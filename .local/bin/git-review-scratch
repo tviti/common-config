@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Emit an org-mode review form, one subtree per commit in a range.
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: git review-scratch [<range>]
+
+Writes an org-mode review form to stdout, one subtree per commit in
+<range>, newest first. <range> defaults to the commits on this branch
+since it diverged from master (or main).
+
+  git review-scratch > review-scratch.org
+  git review-scratch 27b4bbb..HEAD > review-scratch.org
+EOF
+}
+
+case "${1-}" in
+	-h) usage; exit 0 ;;
+esac
+
+if [ "$#" -gt 1 ]; then
+	usage >&2
+	exit 2
+fi
+
+git rev-parse --git-dir >/dev/null
+
+# Prefix the comma org uses to escape a line that would otherwise read as a
+# headline or a keyword inside an example block.
+org_escape() {
+	sed -E 's/^(\*|,|#\+)/,\1/'
+}
+
+range=${1-}
+if [ -z "$range" ]; then
+	base=
+	for b in master main; do
+		if git rev-parse --verify --quiet "refs/heads/$b" >/dev/null; then
+			base=$b
+			break
+		fi
+	done
+	if [ -z "$base" ]; then
+		echo "no master or main branch; pass a range explicitly" >&2
+		exit 2
+	fi
+	range="$(git rev-parse --short "$(git merge-base "$base" HEAD)")..HEAD"
+fi
+
+revs=$(git rev-list "$range")
+if [ -z "$revs" ]; then
+	echo "no commits in $range" >&2
+	exit 1
+fi
+
+newest=$(printf '%s\n' "$revs" | head -1)
+oldest=$(printf '%s\n' "$revs" | tail -1)
+base_sha=$(git rev-parse --verify --quiet "${oldest}^" || echo "(root commit)")
+
+cat <<EOF
+#+TITLE: Review scratch: ${range}
+#+DATE: $(date '+[%Y-%m-%d %a]')
+#+TODO: TODO(t) REVIEWED(v)
+#+TODO: OPEN(o) | IMPLEMENTED(i) MODIFIED(m) REJECTED(x)
+
+# One subtree per commit, newest first. Read its diff, then:
+#
+#   - Rewrite the message under Revised message. An empty block means the
+#     original stands.
+#   - File each finding under Comments as its own entry, linked to the code
+#     it is about:
+#
+#       *** OPEN Short summary
+#       [[file:src/gisdb/mirror.py::42][mirror.py:42]]
+#       What is wrong, and what you want instead.
+#
+#   - Mark the commit REVIEWED once you have been through its whole diff.
+#
+# The responder session answers each comment in place, and sets it to
+# IMPLEMENTED, MODIFIED or REJECTED once you have settled it. Comments that
+# are not about one commit go under Branch notes.
+
+* Branch notes
+:PROPERTIES:
+:RANGE: ${range}
+:BASE: ${base_sha}
+:HEAD: ${newest}
+:BRANCH: $(git rev-parse --abbrev-ref HEAD)
+:END:
+
+EOF
+
+printf '%s\n' "$revs" | while read -r sha; do
+	printf '* TODO %s\n' "$(git log -1 --format=%s "$sha")"
+	printf ':PROPERTIES:\n:COMMIT: %s\n:END:\n\n' "$sha"
+
+	printf '** Original message\n#+begin_example\n'
+	printf '%s\n' "$(git log -1 --format=%B "$sha")" | org_escape
+	printf '#+end_example\n\n'
+
+	printf '** Revised message\n#+begin_example\n#+end_example\n\n'
+	printf '** Comments\n\n'
+done
