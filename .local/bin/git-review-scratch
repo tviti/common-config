@@ -61,7 +61,7 @@ base_sha=$(git rev-parse --verify --quiet "${oldest}^" || echo "(root commit)")
 cat <<EOF
 #+TITLE: Review scratch: ${range}
 #+DATE: $(date '+[%Y-%m-%d %a]')
-#+TODO: TODO(t) REVIEWED(v)
+#+TODO: TODO(t) | REVIEWED(v)
 #+TODO: OPEN(o) | IMPLEMENTED(i) MODIFIED(m) REJECTED(x)
 
 # One subtree per commit, newest first. Read its diff, then:
