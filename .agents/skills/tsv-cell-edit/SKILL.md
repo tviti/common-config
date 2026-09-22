@@ -64,8 +64,11 @@ changing:
     {"op": "delete_row",    "row": 7},
     {"op": "delete_row",    "where": {"id": "101"}},
     {"op": "add_column",    "name": "flag", "default": ""},
+    {"op": "add_column",    "name": "flag", "default": "", "after": "id"},
     {"op": "delete_column", "name": "flag"},
-    {"op": "rename_column", "name": "flag", "to": "flagged"}
+    {"op": "rename_column", "name": "flag", "to": "flagged"},
+    {"op": "move_column",   "name": "url", "before": "description"},
+    {"op": "reorder_columns", "columns": ["id", "url", "description"]}
   ]
 }
 ```
@@ -78,9 +81,11 @@ Operation types:
 | `append_row` | `values` (dict) | add a new row at the end; unmentioned columns default to `""` |
 | `insert_row` | `row`, `values` (dict) | insert a new row before position `row`; unmentioned columns default to `""` |
 | `delete_row` | `row` or `where` | remove a row; the deleted row's full contents are printed in the log (preview the batch with `--dry-run` first) |
-| `add_column` | `name`, optional `default` | add a new column to every row |
+| `add_column` | `name`, optional `default`, optional `before`/`after`/`position` | add a new column to every row; last unless placed |
 | `delete_column` | `name` | remove a column from the header and every row |
 | `rename_column` | `name`, `to` | rename a column, leaving all values in place |
+| `move_column` | `name`, one of `before`/`after` (column name) or `position` (1-indexed) | move one column, carrying its values with it |
+| `reorder_columns` | `columns` (the full header in its new order) | reorder every column in one op; the list must name each existing column exactly once |
 
 #### Addressing rows
 
@@ -111,6 +116,15 @@ Operation types:
   so `add_column`/`rename_column`/`delete_column` affect the operations
   after them. Referring to a column by its old name after a rename is an
   error.
+- `move_column` and `reorder_columns` change positions, not names, so they
+  have no effect on how later ops resolve columns: `{"col": "url"}` still
+  means the `url` column wherever it now sits. Nothing in this skill ever
+  addresses a column by position, so there is nothing to renumber.
+- For a whole-table reorder prefer `reorder_columns` over a chain of
+  `move_column`s: it validates that `columns` is exactly the existing header
+  as a set, so a typo, a forgotten column, or a duplicate is an error rather
+  than a wrong result. `position` for `move_column`/`add_column` is the
+  column's 1-indexed slot in the header *after* the op.
 - Any column not mentioned in `values` is left untouched (`set_row`) or
   defaulted to `""` (`append_row`/`insert_row`). This is exactly what makes
   mostly-null rows easy: you only ever specify the columns you actually care

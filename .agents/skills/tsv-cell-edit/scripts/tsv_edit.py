@@ -18,8 +18,11 @@ edits.json format:
     {"op": "delete_row",    "row": 7},
     {"op": "delete_row",    "where": {"id": "101"}},
     {"op": "add_column",    "name": "flag", "default": ""},
+    {"op": "add_column",    "name": "flag", "default": "", "after": "id"},
     {"op": "delete_column", "name": "flag"},
-    {"op": "rename_column", "name": "flag", "to": "flagged"}
+    {"op": "rename_column", "name": "flag", "to": "flagged"},
+    {"op": "move_column",   "name": "url", "before": "description"},
+    {"op": "reorder_columns", "columns": ["id", "url", "description"]}
   ]
 }
 
@@ -50,6 +53,14 @@ Column addressing:
   "values" is left as-is (set_row) or defaulted to "" (append_row/insert_row
   on a brand new row). This is the safe way to handle rows that are mostly
   null columns: you only ever specify the columns you actually care about.
+- "add_column" puts the new column last unless given exactly one of
+  "before": <column>, "after": <column> or "position": <1-indexed>.
+  "move_column" takes the same three keys and requires one of them.
+  "reorder_columns" takes "columns", the whole header in its new order; it
+  must name every existing column exactly once, so a forgotten, unknown or
+  duplicated name is an error rather than a silently dropped column.
+  Neither op changes any column's name, so column-name resolution in the
+  ops after them is unaffected.
 
 Values:
 - Values are written verbatim. A value containing a tab, newline or
@@ -230,6 +241,28 @@ class Batch:
                 return self.fail(n, f"{field!r}: column name contains a {label}, which plain TSV cannot represent")
         return name
 
+    def placement(self, n, op, header):
+        """Resolve 'before'/'after'/'position' to the index at which to insert
+        a column into `header` (which, for move_column, no longer contains
+        the moving column). With none of them the column goes last."""
+        keys = [k for k in ("before", "after", "position") if k in op]
+        if len(keys) > 1:
+            return self.fail(n, f"give at most one of 'before', 'after', 'position', not {keys}")
+        if not keys:
+            return len(header)
+        key, v = keys[0], op[keys[0]]
+        if key == "position":
+            if not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= len(header) + 1:
+                return self.fail(n, f"'position' must be an integer from 1 to {len(header) + 1}, got {v!r}")
+            return v - 1
+        if not isinstance(v, str):
+            return self.fail(n, f"{key!r} must be a column name, got {v!r}")
+        if v == op.get("name"):
+            return self.fail(n, f"cannot place column {v!r} {key} itself")
+        if v not in header:
+            return self.fail(n, f"unknown column {v!r} in {key!r}. Valid columns: {header}")
+        return header.index(v) + (1 if key == "after" else 0)
+
     def value(self, n, v, ctx):
         try:
             s = coerce(v)
@@ -353,14 +386,15 @@ class Batch:
         if self.column_name(n, name, "name") is None:
             return
         default = self.value(n, op.get("default", ""), "default")
-        if default is None:
+        at = self.placement(n, op, self.header)
+        if default is None or at is None:
             return
         for r in self.rows:
             self.pad(r)  # square rows up at the OLD width before widening
-        self.header.append(name)
+        self.header.insert(at, name)
         for r in self.rows:
-            r["cells"].append(default)
-        self.log.append(f"added column {name!r} with default {default!r}")
+            r["cells"].insert(at, default)
+        self.log.append(f"added column {name!r} at position {at + 1} with default {default!r}")
 
     def op_delete_column(self, n, op):
         if not self.need(n, op, "name"):
@@ -391,6 +425,57 @@ class Batch:
             return
         self.header[ci] = to
         self.log.append(f"renamed column {op['name']!r} -> {to!r}")
+
+    def op_move_column(self, n, op):
+        if not self.need(n, op, "name"):
+            return
+        ci = self.col_index(n, op["name"])
+        if ci is None:
+            return
+        keys = [k for k in ("before", "after", "position") if k in op]
+        if not keys:
+            self.fail(n, "'move_column' requires one of 'before', 'after', 'position'")
+            return
+        # Place it relative to the header with the moving column taken out.
+        at = self.placement(n, op, self.header[:ci] + self.header[ci + 1:])
+        if at is None:
+            return
+        for r in self.rows:
+            self.pad(r)  # so every row has a cell at ci to move
+        self.header.insert(at, self.header.pop(ci))
+        for r in self.rows:
+            r["cells"].insert(at, r["cells"].pop(ci))
+        where = {"before": "before", "after": "after", "position": "to position"}[keys[0]]
+        self.log.append(f"moved column {op['name']!r} {where} {op[keys[0]]!r}; header is now {self.header}")
+
+    def op_reorder_columns(self, n, op):
+        if not self.need(n, op, "columns"):
+            return
+        cols = op["columns"]
+        if not isinstance(cols, list) or not all(isinstance(c, str) for c in cols):
+            self.fail(n, f"'columns' must be a list of column names, got {cols!r}")
+            return
+        problems = []
+        missing = [c for c in self.header if c not in cols]
+        unknown = sorted({c for c in cols if c not in self.header})
+        dupes = sorted({c for c in cols if cols.count(c) > 1})
+        if missing:
+            problems.append(f"missing {missing}")
+        if unknown:
+            problems.append(f"unknown {unknown}")
+        if dupes:
+            problems.append(f"duplicated {dupes}")
+        if problems:
+            self.fail(n, f"'columns' must list every existing column exactly once: "
+                         f"{'; '.join(problems)}. Current header: {self.header}")
+            return
+        order = [self.header.index(c) for c in cols]
+        for r in self.rows:
+            self.pad(r)
+            # Keep cells past the header so the width check still sees them.
+            r["cells"] = [r["cells"][i] for i in order] + r["cells"][len(order):]
+        old, self.header = self.header, list(cols)
+        self.log.append(f"reordered columns {old} -> {self.header}")
 
 
 def check_widths(header, rows, padded, pad_ragged):

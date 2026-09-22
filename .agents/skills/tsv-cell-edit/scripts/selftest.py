@@ -82,6 +82,44 @@ rc, o = run(EDIT, f, ops("e2.json", {"op": "add_column", "name": ""},
                          {"op": "rename_column", "name": "note", "to": 42}), os.path.join(tmp, "e2.tsv"))
 check("bad column names rejected", rc == 1 and o.count("  - ") == 3, o)
 
+print("column placement")
+e = ops("m.json", {"op": "move_column", "name": "note", "before": "id"},
+        {"op": "add_column", "name": "z", "default": "0", "after": "note"},
+        {"op": "add_column", "name": "p", "position": 1},
+        {"op": "move_column", "name": "p", "position": 5})
+rc, o = run(EDIT, f, e, os.path.join(tmp, "m.tsv"))
+check("move/add with before/after/position", rc == 0 and out(os.path.join(tmp, "m.tsv")) ==
+      "note\tz\tid\tname\tp\nx\t0\t1\ta\t\ny\t0\t2\tb\t\nz\t0\t3\tc\t\nw\t0\t4\td\t\n",
+      o + repr(out(os.path.join(tmp, "m.tsv")) if os.path.exists(os.path.join(tmp, "m.tsv")) else o))
+rc, o = run(EDIT, f, ops("m2.json", {"op": "move_column", "name": "note"},
+                         {"op": "move_column", "name": "note", "before": "note"},
+                         {"op": "move_column", "name": "note", "before": "id", "after": "name"},
+                         {"op": "move_column", "name": "note", "position": 4},
+                         {"op": "move_column", "name": "nope", "before": "id"},
+                         {"op": "add_column", "name": "q", "before": "nope"},
+                         {"op": "add_column", "name": "q", "position": 0}), os.path.join(tmp, "m2.tsv"))
+check("bad placements all rejected", rc == 1 and o.count("  - ") == 7 and not os.path.exists(os.path.join(tmp, "m2.tsv")), o)
+
+print("reorder_columns")
+rc, o = run(EDIT, f, ops("ro.json", {"op": "reorder_columns", "columns": ["note", "id", "name"]}), os.path.join(tmp, "ro.tsv"))
+check("valid permutation", rc == 0 and out(os.path.join(tmp, "ro.tsv")) ==
+      "note\tid\tname\nx\t1\ta\ny\t2\tb\nz\t3\tc\nw\t4\td\n", o)
+rc, o = run(EDIT, f, ops("ro2.json", {"op": "reorder_columns", "columns": ["note", "id"]}), os.path.join(tmp, "ro2.tsv"))
+check("missing column rejected", rc == 1 and "missing ['name']" in o, o)
+rc, o = run(EDIT, f, ops("ro3.json", {"op": "reorder_columns", "columns": ["note", "id", "name", "extra"]}), os.path.join(tmp, "ro3.tsv"))
+check("extra column rejected", rc == 1 and "unknown ['extra']" in o, o)
+rc, o = run(EDIT, f, ops("ro4.json", {"op": "reorder_columns", "columns": ["note", "id", "id"]}), os.path.join(tmp, "ro4.tsv"))
+check("duplicate column rejected", rc == 1 and "duplicated ['id']" in o and "missing ['name']" in o
+      and not os.path.exists(os.path.join(tmp, "ro4.tsv")), o)
+rc, o = run(EDIT, f, ops("ro5.json", {"op": "rename_column", "name": "note", "to": "comment"},
+                         {"op": "reorder_columns", "columns": ["comment", "id", "name"]},
+                         {"op": "set", "row": 1, "col": "comment", "value": "Q"}), os.path.join(tmp, "ro5.tsv"))
+check("rename then reorder resolves new name", rc == 0 and out(os.path.join(tmp, "ro5.tsv")) ==
+      "comment\tid\tname\nQ\t1\ta\ny\t2\tb\nz\t3\tc\nw\t4\td\n", o)
+rc, o = run(EDIT, f, ops("ro6.json", {"op": "rename_column", "name": "note", "to": "comment"},
+                         {"op": "reorder_columns", "columns": ["note", "id", "name"]}), os.path.join(tmp, "ro6.tsv"))
+check("reorder by pre-rename name rejected", rc == 1 and "missing ['comment']" in o and "unknown ['note']" in o, o)
+
 print("values")
 rc, o = run(EDIT, f, ops("v.json", {"op": "set", "row": 1, "col": "note", "value": "a\tb"},
                          {"op": "set", "row": 2, "col": "note", "value": "a\nb"}), os.path.join(tmp, "v.tsv"))
@@ -103,12 +141,18 @@ rc, o = run(EDIT, r, s1, os.path.join(tmp, "s.tsv"))
 check("short row blocks without flag", rc == 1, o)
 rc, o = run(EDIT, r, ops("s2.json", {"op": "add_column", "name": "f"}), os.path.join(tmp, "s2.tsv"))
 check("add_column does not bypass the gate", rc == 1, o)
+rc, o = run(EDIT, r, ops("s2b.json", {"op": "reorder_columns", "columns": ["note", "id", "name"]}), os.path.join(tmp, "s2b.tsv"))
+check("reorder_columns does not bypass the gate", rc == 1, o)
 rc, o = run(EDIT, r, s1, os.path.join(tmp, "s3.tsv"), "--pad-ragged")
 check("--pad-ragged pads", rc == 0 and out(os.path.join(tmp, "s3.tsv")) == "id\tname\tnote\n1\ta\ty\n2\tb\t\n", o)
 lo = tsv("long.tsv", "id\tname\n1\ta\tEXTRA\n")
 rc, o = run(EDIT, lo, ops("l.json", {"op": "set", "row": 1, "col": "name", "value": "q"}),
             os.path.join(tmp, "l.tsv"), "--pad-ragged")
 check("over-long row always fails", rc == 1 and "never dropped" in o, o)
+rc, o = run(EDIT, lo, ops("l2.json", {"op": "reorder_columns", "columns": ["name", "id"]}),
+            os.path.join(tmp, "l2.tsv"))
+check("reorder_columns keeps over-long rows failing", rc == 1 and "never dropped" in o
+      and not os.path.exists(os.path.join(tmp, "l2.tsv")), o)
 
 print("duplicate headers")
 dup = tsv("dup.tsv", "id\tval\tval\n1\ta\tb\n")
