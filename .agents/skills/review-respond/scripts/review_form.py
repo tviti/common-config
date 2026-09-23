@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""Read and edit the org review form written by `git review-scratch`.
+
+Installed on PATH as `git-review-form`, so it runs as `git review-form`.
+
+Every edit is a line-range splice on the file's original text; nothing is
+re-serialized, so the reviewer's formatting survives untouched. Every write
+refuses while Emacs holds its lockfile (`.#<name>`, present exactly while
+the buffer has unsaved changes), never removes that lockfile, and overwrites
+the file in place so the inode Emacs' auto-revert watches stays the same.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_KEYWORDS = [
+    "TODO", "REVIEWED",
+    "OPEN", "PUSHBACK", "IMPLEMENTED", "MODIFIED", "REJECTED",
+]
+COMMIT_PENDING = {"TODO"}
+COMMENT_PENDING = {"OPEN", "PUSHBACK"}
+COMMENT_STATES = {"OPEN", "PUSHBACK", "IMPLEMENTED", "MODIFIED", "REJECTED"}
+# States only the reviewer may set.
+REVIEWER_STATES = {"OPEN", "REJECTED"}
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+class Refused(Exception):
+    """A precondition failed; the message says which."""
+
+
+# ---------------------------------------------------------------- git
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], text=True, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        raise Refused(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def git_dir():
+    return Path(git("rev-parse", "--absolute-git-dir"))
+
+
+def review_dir():
+    return git_dir() / "review"
+
+
+def current_branch():
+    return git("rev-parse", "--abbrev-ref", "HEAD")
+
+
+def form_path(branch=None):
+    return review_dir() / f"{branch or current_branch()}.org"
+
+
+def range_shas(base):
+    if not base or base == "(root commit)":
+        out = git("rev-list", "HEAD")
+    else:
+        out = git("rev-list", f"{base}..HEAD")
+    return out.split()
+
+
+# ---------------------------------------------------------------- files
+
+
+def lockfile_for(path):
+    path = Path(path)
+    return path.parent / f".#{path.name}"
+
+
+def is_locked(path):
+    # Emacs' lockfile is a dangling symlink; exists() would miss it.
+    return os.path.lexists(lockfile_for(path))
+
+
+def read_text(path):
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        return f.read()
+
+
+def check_unlocked(path):
+    if is_locked(path):
+        raise Refused(
+            f"{path} has unsaved changes in Emacs ({lockfile_for(path)} "
+            "exists); save the buffer and retry")
+
+
+def write_in_place(path, text, expected=None):
+    """Overwrite path with text on the same inode.
+
+    Refuses while the Emacs lockfile exists, and, when expected is given,
+    if the file changed since it was read.
+    """
+    check_unlocked(path)
+    with open(path, "r+", encoding="utf-8", newline="") as f:
+        if expected is not None and f.read() != expected:
+            raise Refused(f"{path} changed while being edited; retry")
+        f.seek(0)
+        f.truncate()
+        f.write(text)
+
+
+def org_timestamp(t=None):
+    lt = time.localtime(t)
+    return time.strftime(f"[%Y-%m-%d {WEEKDAYS[lt.tm_wday]} %H:%M]", lt)
+
+
+# ---------------------------------------------------------------- parser
+
+HEADING_RE = re.compile(r"^(\*+) (.*?)[ \t]*$")
+PLANNING_RE = re.compile(r"^\s*(SCHEDULED|DEADLINE|CLOSED):")
+PROP_RE = re.compile(r"^\s*:([^:\s]+):[ \t]*(.*?)[ \t]*$")
+
+
+class Node:
+    def __init__(self, level, keyword, title, start):
+        self.level = level
+        self.keyword = keyword
+        self.title = title
+        self.start = start          # index of the heading line
+        self.end = None             # exclusive end of the whole subtree
+        self.section_end = None     # exclusive end before the first child
+        self.children = []
+        self.parent = None
+        self.props = {}             # name -> (value, line index)
+        self.props_end = None       # index just past :END:, or None
+        self.planning_end = start + 1
+
+    def prop(self, name, default=None):
+        v = self.props.get(name.upper())
+        return v[0] if v else default
+
+    def child(self, title):
+        for c in self.children:
+            if c.title == title and c.keyword is None:
+                return c
+        return None
+
+
+class Form:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.text = read_text(path)
+        self.lines = self.text.splitlines(keepends=True)
+        self.keywords = self._keywords()
+        self.root = Node(0, None, "", -1)
+        self._parse()
+
+    def _keywords(self):
+        found = []
+        for ln in self.lines:
+            m = re.match(r"^#\+(?:SEQ_|TYP_)?TODO:(.*)$", ln.rstrip("\n"),
+                         re.IGNORECASE)
+            if m:
+                for tok in m.group(1).split():
+                    if tok != "|":
+                        found.append(re.sub(r"\(.*\)$", "", tok))
+        return set(found or DEFAULT_KEYWORDS)
+
+    def _parse(self):
+        stack = [self.root]
+        n = len(self.lines)
+        for i, raw in enumerate(self.lines):
+            m = HEADING_RE.match(raw.rstrip("\r\n"))
+            if not m:
+                continue
+            level = len(m.group(1))
+            rest = m.group(2)
+            parts = rest.split(None, 1)
+            keyword = None
+            if parts and parts[0] in self.keywords:
+                keyword = parts[0]
+                rest = parts[1] if len(parts) > 1 else ""
+            node = Node(level, keyword, rest, i)
+            while stack[-1].level >= level:
+                done = stack.pop()
+                done.end = i
+            parent = stack[-1]
+            if parent.section_end is None:
+                parent.section_end = i
+            node.parent = parent
+            parent.children.append(node)
+            stack.append(node)
+        for node in stack:
+            node.end = n
+        self._finish(self.root, n)
+
+    def _finish(self, node, n):
+        if node.section_end is None:
+            node.section_end = node.end if node.level else n
+        if node.level:
+            self._read_props(node)
+        for c in node.children:
+            self._finish(c, n)
+
+    def _read_props(self, node):
+        i = node.start + 1
+        if i < node.section_end and PLANNING_RE.match(self.lines[i]):
+            i += 1
+        node.planning_end = i
+        if i < node.section_end and self.lines[i].strip() == ":PROPERTIES:":
+            j = i + 1
+            while j < node.section_end:
+                s = self.lines[j].strip()
+                if s == ":END:":
+                    node.props_end = j + 1
+                    break
+                m = PROP_RE.match(self.lines[j].rstrip("\r\n"))
+                if m:
+                    node.props[m.group(1).upper()] = (m.group(2), j)
+                j += 1
+
+    # -- structure ------------------------------------------------------
+
+    def branch_notes(self):
+        for c in self.root.children:
+            if c.title == "Branch notes":
+                return c
+        return None
+
+    def commits(self):
+        return [c for c in self.root.children if c.prop("COMMIT")]
+
+    def comments(self, commit):
+        box = commit.child("Comments")
+        return box.children if box else []
+
+    def note_comments(self):
+        notes = self.branch_notes()
+        if not notes:
+            return []
+        return [c for c in notes.children if c.keyword in COMMENT_STATES]
+
+    def last_response_author(self, comment):
+        author = None
+        for c in comment.children:
+            words = c.title.split()
+            if words and words[0] == "Response":
+                author = c.prop("AUTHOR") or (words[1] if len(words) > 1
+                                              else None)
+        return author
+
+    def resolve(self, addr):
+        """Map `<short sha>/<n>` or `notes/<n>` to (commit, comment)."""
+        m = re.fullmatch(r"([0-9a-fA-F]{4,40}|notes)/(\d+)", addr)
+        if not m:
+            raise Refused(f"bad address {addr!r}; want <short sha>/<n>")
+        key, n = m.group(1).lower(), int(m.group(2))
+        if key == "notes":
+            commit, comments = self.branch_notes(), self.note_comments()
+        else:
+            hits = [c for c in self.commits()
+                    if c.prop("COMMIT").lower().startswith(key)]
+            if not hits:
+                raise Refused(f"no commit {key} in {self.path}")
+            if len(hits) > 1:
+                raise Refused(f"{key} is ambiguous in {self.path}")
+            commit = hits[0]
+            comments = self.comments(commit)
+        if not 1 <= n <= len(comments):
+            raise Refused(f"{addr}: {len(comments)} comment(s) there")
+        return commit, comments[n - 1]
+
+
+def splice(lines, edits):
+    """Apply (index, delete_count, new_lines) edits, bottom-up.
+
+    Edits at the same index are applied in reverse order of listing, so
+    the first-listed edit's lines end up first in the file.
+    """
+    out = list(lines)
+    order = sorted(range(len(edits)), key=lambda k: (edits[k][0], k),
+                   reverse=True)
+    for k in order:
+        idx, count, new = edits[k]
+        if idx == len(out) and out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out[idx:idx + count] = new
+    return "".join(out)
+
+
+def default_form(arg):
+    p = Path(arg) if arg else form_path()
+    if not p.is_file():
+        raise Refused(f"no review form at {p}; run `git review-scratch`")
+    return p
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_path(a):
+    print(form_path(a.branch))
+
+
+def short(sha):
+    return sha[:7]
+
+
+def cmd_status(a):
+    form = Form(default_form(a.form))
+    notes = form.branch_notes()
+    base = notes.prop("BASE") if notes else None
+    in_range = set(range_shas(base))
+    commit_counts, comment_counts = {}, {}
+    pending = False
+
+    def show_comments(prefix, comments):
+        nonlocal pending
+        for n, c in enumerate(comments, 1):
+            kw = c.keyword or "-"
+            comment_counts[kw] = comment_counts.get(kw, 0) + 1
+            pending |= kw in COMMENT_PENDING
+            who = form.last_response_author(c)
+            tail = f"  (last response: {who})" if who else ""
+            print(f"    {prefix}/{n:<3} {kw:<11} {c.title}{tail}")
+
+    if form.note_comments():
+        print("Branch notes")
+        show_comments("notes", form.note_comments())
+    for c in form.commits():
+        sha = c.prop("COMMIT")
+        kw = c.keyword or "-"
+        commit_counts[kw] = commit_counts.get(kw, 0) + 1
+        pending |= kw in COMMIT_PENDING
+        flags = []
+        if sha not in in_range:
+            flags.append("stale")
+        suffix = f"  [{', '.join(flags)}]" if flags else ""
+        print(f"{kw:<9} {short(sha)} {c.title}{suffix}")
+        show_comments(short(sha), form.comments(c))
+
+    def fmt(counts):
+        return ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "0"
+
+    ncomments = sum(comment_counts.values())
+    print(f"\ncommits: {fmt(commit_counts)}")
+    print(f"comments: {ncomments}" +
+          (f" ({fmt(comment_counts)})" if ncomments else ""))
+    if a.gate and pending:
+        return 1
+    return 0
+
+
+def state_line(new, old, ts):
+    return "- State %-12s from %-12s %s\n" % (
+        f'"{new}"', f'"{old}"' if old else '""', ts)
+
+
+def cmd_reply(a):
+    path = default_form(a.form)
+    state = a.state.upper()
+    if state not in COMMENT_STATES:
+        raise Refused(f"unknown state {a.state}; one of "
+                      f"{', '.join(sorted(COMMENT_STATES))}")
+    if state in REVIEWER_STATES and not a.as_reviewer:
+        raise Refused(f"{state} is the reviewer's to set; pass --as-reviewer "
+                      "if you are the reviewer")
+    if a.file is not None:
+        text = sys.stdin.read() if a.file == "-" else read_text(a.file)
+    else:
+        text = a.message
+    body = text.splitlines()
+    while body and not body[-1].strip():
+        body.pop()
+    if not body:
+        raise Refused("empty reply")
+    for n, ln in enumerate(body, 1):
+        if HEADING_RE.match(ln):
+            raise Refused(f"reply line {n} starts with '*', which org reads "
+                          "as a heading; use '-' for list items")
+
+    check_unlocked(path)
+    form = Form(path)
+    _, c = form.resolve(a.addr)
+    ts = org_timestamp()
+    old = c.keyword
+    stars = "*" * (c.level + 1)
+
+    # Response goes after the last non-blank line of the comment subtree.
+    at = c.end
+    while at > c.start + 1 and not form.lines[at - 1].strip():
+        at -= 1
+    response = [f"{stars} Response {a.author} {ts}\n", ":PROPERTIES:\n",
+                f":AUTHOR: {a.author}\n", ":END:\n"]
+    response += [ln + "\n" for ln in body]
+
+    edits = []
+    if state != old:
+        log = state_line(state, old, ts)
+        drawer = None
+        for i in range(c.start + 1, c.section_end):
+            if form.lines[i].strip() == ":LOGBOOK:":
+                drawer = i
+                break
+        if drawer is not None:
+            edits.append((drawer + 1, 0, [log]))
+        else:
+            where = c.props_end or c.planning_end
+            edits.append((where, 0, [":LOGBOOK:\n", log, ":END:\n"]))
+        heading = form.lines[c.start]
+        nl = heading[len(heading.rstrip("\r\n")):] or "\n"
+        new_heading = f"{'*' * c.level} {state} {c.title}".rstrip() + nl
+        edits.append((c.start, 1, [new_heading]))
+    # Listed last so, at a shared index, it lands after the LOGBOOK.
+    edits.append((at, 0, response))
+    write_in_place(path, splice(form.lines, edits), expected=form.text)
+    print(f"{a.addr}: {old or '-'} -> {state}  {c.title}")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="git review-form", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("path", help="print the form path")
+    s.add_argument("--branch")
+    s.set_defaults(fn=cmd_path)
+
+    s = sub.add_parser("status", help="list commits and comments")
+    s.add_argument("form", nargs="?")
+    s.add_argument("--gate", action="store_true",
+                   help="exit 1 if any commit is TODO or comment OPEN/PUSHBACK")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("reply", help="answer a comment and set its state")
+    s.add_argument("addr", help="<short sha>/<n> or notes/<n>, as status prints")
+    s.add_argument("--author", required=True)
+    s.add_argument("--state", required=True)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("-m", dest="message")
+    g.add_argument("-F", dest="file", help="file with the reply, - for stdin")
+    s.add_argument("--as-reviewer", action="store_true",
+                   help="allow the reviewer-owned states OPEN and REJECTED")
+    s.add_argument("form", nargs="?")
+    s.set_defaults(fn=cmd_reply)
+
+    if argv is None:
+        argv = sys.argv[1:]
+    # argparse cannot take the optional FORM positional after options, so
+    # a lone leftover word becomes FORM.
+    a, extra = p.parse_known_args(argv)
+    if extra:
+        if (len(extra) == 1 and not extra[0].startswith("-")
+                and hasattr(a, "form") and a.form is None):
+            a.form = extra[0]
+        else:
+            p.error(f"unrecognized arguments: {' '.join(extra)}")
+    try:
+        return a.fn(a) or 0
+    except Refused as e:
+        print(f"git review-form {a.cmd}: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

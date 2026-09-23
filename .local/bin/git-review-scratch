@@ -4,25 +4,47 @@ set -euo pipefail
 
 usage() {
 	cat <<'EOF'
-Usage: git review-scratch [<range>]
+Usage: git review-scratch [--stdout] [--force] [--diff] [<range>]
 
-Writes an org-mode review form to stdout, one subtree per commit in
-<range>, newest first. <range> defaults to the commits on this branch
-since it diverged from master (or main).
+Writes an org-mode review form, one subtree per commit in <range>,
+newest first. <range> defaults to the commits on this branch since it
+diverged from master (or main).
 
-  git review-scratch > review-scratch.org
-  git review-scratch 27b4bbb..HEAD > review-scratch.org
+The form goes to $(git review-form path), i.e.
+$(git rev-parse --git-dir)/review/<branch>.org, and its path is printed.
+
+  --stdout  write the form to stdout instead
+  --force   overwrite an existing form (discards its comments; give a
+            new round its own form, e.g. over the fixup commits' range,
+            or use --force once the old review is done)
+  --diff    inline each commit's diff as a folded diff block
+
+  git review-scratch
+  git review-scratch --diff 27b4bbb..HEAD
+  git review-scratch --stdout > review-scratch.org
 EOF
 }
 
-case "${1-}" in
-	-h) usage; exit 0 ;;
-esac
-
-if [ "$#" -gt 1 ]; then
-	usage >&2
-	exit 2
-fi
+to_stdout=
+force=
+with_diff=
+range=
+for arg in "$@"; do
+	case "$arg" in
+		-h|--help) usage; exit 0 ;;
+		--stdout) to_stdout=1 ;;
+		--force) force=1 ;;
+		--diff) with_diff=1 ;;
+		-*) usage >&2; exit 2 ;;
+		*)
+			if [ -n "$range" ]; then
+				usage >&2
+				exit 2
+			fi
+			range=$arg
+			;;
+	esac
+done
 
 git rev-parse --git-dir >/dev/null
 
@@ -32,7 +54,6 @@ org_escape() {
 	sed -E 's/^(\*|,|#\+)/,\1/'
 }
 
-range=${1-}
 if [ -z "$range" ]; then
 	base=
 	for b in master main; do
@@ -57,48 +78,118 @@ fi
 newest=$(printf '%s\n' "$revs" | head -1)
 oldest=$(printf '%s\n' "$revs" | tail -1)
 base_sha=$(git rev-parse --verify --quiet "${oldest}^" || echo "(root commit)")
+branch=$(git rev-parse --abbrev-ref HEAD)
 
-cat <<EOF
-#+TITLE: Review scratch: ${range}
+# orgit links want the repo as a directory; shorten $HOME so the form stays
+# valid on machines where the home directory differs.
+repo=$(git rev-parse --show-toplevel)
+case "$repo" in
+	"$HOME"/*) repo="~${repo#"$HOME"}" ;;
+esac
+
+emit() {
+	cat <<EOF
+#+TITLE: Review scratch: ${branch}
 #+DATE: $(date '+[%Y-%m-%d %a]')
+#+STARTUP: logdrawer
 #+TODO: TODO(t) | REVIEWED(v)
-#+TODO: OPEN(o) | IMPLEMENTED(i) MODIFIED(m) REJECTED(x)
+#+TODO: OPEN(o!) PUSHBACK(p!) | IMPLEMENTED(i!) MODIFIED(m!) REJECTED(r!)
 
-# One subtree per commit, newest first. Read its diff, then:
+# One subtree per commit, newest first. Read its diff (follow the
+# orgit-rev link under the heading), then:
 #
 #   - Rewrite the message under Revised message. An empty block means the
 #     original stands.
 #   - File each finding under Comments as its own entry, linked to the code
-#     it is about:
+#     it is about at the reviewed commit:
 #
 #       *** OPEN Short summary
-#       [[file:src/gisdb/mirror.py::42][mirror.py:42]]
+#       [[orgit-blob:${repo}::<sha>/src/mirror.py#42][src/mirror.py:42]]
 #       What is wrong, and what you want instead.
 #
 #   - Mark the commit REVIEWED once you have been through its whole diff.
 #
-# The responder session answers each comment in place, and sets it to
-# IMPLEMENTED, MODIFIED or REJECTED once you have settled it. Comments that
-# are not about one commit go under Branch notes.
+# Comments that are not about one commit go under Branch notes.
+#
+# Who moves a comment between states:
+#
+#   OPEN                           reviewer files it
+#   OPEN -> IMPLEMENTED | MODIFIED responder, with a Response subheading
+#   OPEN -> PUSHBACK               responder, with its reason
+#   PUSHBACK -> OPEN | REJECTED    reviewer
+#   any -> OPEN                    reviewer, to reopen
+#
+# The responder writes to this file while you have it open. It refuses to
+# write while this buffer has unsaved changes, so save often; Emacs
+# reverts the buffer to pick up its edits.
+#
+# Do not rebase or amend the branch while this review is open; the
+# responder answers with fixup commits. Once every comment is settled,
+# fold them with \`git rebase -i --autosquash\` and apply the Revised
+# messages there. For another round, generate a new form.
+#
+# orgit-blob links stay pinned to the reviewed commit. After that final
+# rebase the reviewed commits stay reachable through the reflog for about
+# 30 days, after which such links stop resolving.
 
 * Branch notes
 :PROPERTIES:
 :RANGE: ${range}
 :BASE: ${base_sha}
 :HEAD: ${newest}
-:BRANCH: $(git rev-parse --abbrev-ref HEAD)
+:BRANCH: ${branch}
+:REPO: ${repo}
 :END:
 
 EOF
 
-printf '%s\n' "$revs" | while read -r sha; do
-	printf '* TODO %s\n' "$(git log -1 --format=%s "$sha")"
-	printf ':PROPERTIES:\n:COMMIT: %s\n:END:\n\n' "$sha"
+	printf '%s\n' "$revs" | while read -r sha; do
+		printf '* TODO %s\n' "$(git log -1 --format=%s "$sha")"
+		printf ':PROPERTIES:\n:COMMIT: %s\n:END:\n' "$sha"
+		printf '[[orgit-rev:%s::%s][%s]]\n\n' "$repo" "$sha" "$(git rev-parse --short "$sha")"
 
-	printf '** Original message\n#+begin_example\n'
-	printf '%s\n' "$(git log -1 --format=%B "$sha")" | org_escape
-	printf '#+end_example\n\n'
+		printf '** Original message\n#+begin_example\n'
+		printf '%s\n' "$(git log -1 --format=%B "$sha")" | org_escape
+		printf '#+end_example\n\n'
 
-	printf '** Revised message\n#+begin_example\n#+end_example\n\n'
-	printf '** Comments\n\n'
-done
+		printf '** Revised message\n#+begin_example\n#+end_example\n\n'
+
+		if [ -n "$with_diff" ]; then
+			printf '** Diff\n:PROPERTIES:\n:VISIBILITY: folded\n:END:\n'
+			printf '#+begin_src diff\n'
+			git show --format= --no-color "$sha" | org_escape
+			printf '#+end_src\n\n'
+		fi
+
+		printf '** Comments\n\n'
+	done
+}
+
+if [ -n "$to_stdout" ]; then
+	emit
+	exit 0
+fi
+
+form=$(git review-form path)
+lock="$(dirname "$form")/.#$(basename "$form")"
+if [ -L "$lock" ] || [ -e "$lock" ]; then
+	echo "$form has unsaved changes in Emacs ($lock exists); save it first" >&2
+	exit 1
+fi
+if [ -e "$form" ] && [ -z "$force" ]; then
+	echo "$form exists; pass --force to overwrite it (this discards its comments)" >&2
+	exit 1
+fi
+
+review_dir="$(git rev-parse --absolute-git-dir)/review"
+mkdir -p "$(dirname "$form")"
+# The mode local turns on auto-revert without the safe-variable prompt an
+# eval form would raise.
+if [ ! -e "$review_dir/.dir-locals.el" ]; then
+	printf '((org-mode . ((mode . auto-revert))))\n' >"$review_dir/.dir-locals.el"
+fi
+
+# Redirection truncates the existing file in place, so a buffer visiting it
+# keeps watching the same inode.
+emit >"$form"
+printf '%s\n' "$form"
