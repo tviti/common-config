@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Render the review form to HTML; re-render when it changes.
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: git review-preview
+
+Renders $(git review-form path) to HTML next to it, opens the page, and
+re-renders whenever the form changes. The page reloads itself every 2 s.
+Stop with Ctrl-C; the HTML is left in place.
+EOF
+}
+
+case "${1:-}" in
+	-h|--help) usage; exit 0 ;;
+	"") ;;
+	*) usage >&2; exit 2 ;;
+esac
+
+form=$(git review-form path)
+if [ ! -f "$form" ]; then
+	echo "no review form at $form; run git review-scratch" >&2
+	exit 1
+fi
+html=${form%.org}.html
+
+render() {
+	pandoc -f org -t html5 -s \
+		-H <(printf '<meta http-equiv="refresh" content="2">\n') \
+		-o "$html.tmp" "$form" && mv "$html.tmp" "$html"
+}
+
+render
+last=$(/usr/bin/stat -f '%m %z' "$form")
+open "$html"
+echo "previewing $form -> $html"
+while sleep 1; do
+	cur=$(/usr/bin/stat -f '%m %z' "$form")
+	[ "$cur" = "$last" ] && continue
+	last=$cur
+	render || echo "pandoc failed; keeping last render" >&2
+done
