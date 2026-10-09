@@ -1,6 +1,6 @@
 ---
 name: review-respond
-description: Answer a human code review filed in the org-mode review form written by `git review-scratch` (at `.git/review/<branch>.org`). Use when asked to respond to the review, work through the review form or review scratch, address review comments on a branch, or when a `.git/review/*.org` file is mentioned. Covers reading each OPEN comment, making the change as a fixup commit, and replying in the form with a state (IMPLEMENTED, MODIFIED, PUSHBACK).
+description: Answer a human code review filed in the org-mode review form written by `git review-scratch` (at `.git/review/<branch>.org`). Use when asked to respond to the review, work through the review form or review scratch, address review comments on a branch, or when a `.git/review/*.org` file is mentioned. Covers triaging each OPEN comment with the user in the session until they agree on which findings to act on, then making each agreed change as a fixup commit and replying in the form with a state (IMPLEMENTED, MODIFIED, PUSHBACK).
 ---
 
 # Responding to a review form
@@ -12,6 +12,13 @@ subtree per commit, with comments under `** Comments` as
 lines into the file without touching the reviewer's text, keeps the file's
 inode, and refuses to write while Emacs holds unsaved changes.
 
+Responding to a review starts as a conversation with the user, not as
+edits. "Respond to the review" means: tell the user what you make of each
+comment and settle with them which ones to act on and how. Until the user
+agrees to that set, make no edits to the working tree, no commits, and no
+replies in the form. Skip the discussion only when the user tells you to
+in this session (e.g. "just implement all of them").
+
 ## Protocol
 
 1. Run `git review-form status`. It lists each commit (keyword, short sha,
@@ -20,31 +27,47 @@ inode, and refuses to write while Emacs holds unsaved changes.
    Branch notes), state, and the author of its last response. Work the
    OPEN comments oldest commit first (the bottom of the list first).
 
-2. For each OPEN comment:
-   - Read the comment's text in the form. Its
-     `[[orgit-blob:<repo>::<sha>/<path>#<line>][...]]` link points at the
-     code as reviewed; read it with `git show <sha>:<path>` and go to
-     `<line>`.
-   - Make the change and commit it as `git commit --fixup=<COMMIT>`, where
-     `<COMMIT>` is the `:COMMIT:` of the commit subtree the comment is
-     under. One fixup commit per comment, so the reviewer can diff each
-     response on its own.
-   - Reply:
+2. Triage, read-only. For each OPEN comment, read its text in the form.
+   Its `[[orgit-blob:<repo>::<sha>/<path>#<line>][...]]` link points at
+   the code as reviewed; read it with `git show <sha>:<path>` and go to
+   `<line>`. Decide on a proposed disposition:
+   - accept: what you would change (file, function, approach);
+   - modify: the different change you would make instead, and why;
+   - pushback: why you think the comment should not be acted on;
+   - question: what you need from the reviewer to decide.
+
+3. Present the triage to the user in the session, one entry per comment:
+   address, comment title, proposed disposition, and the change or
+   reason in a sentence or two. Then stop and wait for their response.
+
+4. Discuss. The user may agree, overrule a disposition, ask you to look
+   closer, or change what a fix should be. Revise the list and re-present
+   the entries that changed. Keep going until the user says the set is
+   agreed (e.g. "go ahead", "implement those"). Answering a question about
+   one comment is not approval to start on it.
+
+5. Implement the agreed set, oldest commit first:
+   - For each accepted or modified comment, make the change and commit it
+     as `git commit --fixup=<COMMIT>`, where `<COMMIT>` is the `:COMMIT:`
+     of the commit subtree the comment is under. One fixup commit per
+     comment, so the reviewer can diff each response on its own. Then
+     reply:
 
      ```
      git review-form reply <addr> --author claude --state IMPLEMENTED -F reply.txt
      ```
 
-     Use `IMPLEMENTED` when you did what was asked, `MODIFIED` when you
-     addressed the point differently (say how and why). `reply` prints the
-     comment title it resolved the address to; check that it is the one you
-     meant.
+     Use `IMPLEMENTED` when you did what the comment asked, `MODIFIED`
+     when the agreed change differs from it (say how and why). `reply`
+     prints the comment title it resolved the address to; check that it
+     is the one you meant.
+   - For each agreed pushback, reply with `--state PUSHBACK` and the
+     reason, and make no commit for it. The reviewer then reopens it
+     (`OPEN`) or withdraws it (`REJECTED`).
+   - Leave comments the user deferred or did not settle OPEN, with no
+     reply.
 
-3. When you disagree, reply with `--state PUSHBACK` and the reason, and
-   make no commit for it. The reviewer then reopens it (`OPEN`) or
-   withdraws it (`REJECTED`).
-
-4. Finish with `git review-form status` and report the counts: how many
+6. Finish with `git review-form status` and report the counts: how many
    comments you moved to each state, and which remain OPEN.
 
 ## Rules
