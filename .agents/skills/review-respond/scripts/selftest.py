@@ -4,7 +4,8 @@
 Builds a throwaway repo under $TMPDIR with its own HOME and git config,
 puts both tools on PATH, and walks the whole review flow: generate the
 form, set priorities, file a comment, reply, answer with a fixup commit,
-and check that an amend mid-review shows up as a stale commit.
+check that an amend mid-review shows up as a stale commit, and remap the
+form across a rewrite.
 
     python3 .agents/skills/review-respond/scripts/selftest.py [--keep]
 """
@@ -398,6 +399,154 @@ def run_tests(e):
           "--state", "REJECTED", "--as-reviewer", "-m", "Fine as is.")
     r = e.run("git", "review-form", "status", "--gate", ok=False)
     check(r.returncode == 0, "status --gate exits 0 once everything settles")
+
+    test_remap(e)
+
+
+def rebase(e, script):
+    """Run a non-interactive `git rebase -i master` with a sed todo edit."""
+    env = dict(e.env, GIT_SEQUENCE_EDITOR=f"sed -i.bak -e '{script}'")
+    r = subprocess.run(["git", "rebase", "-i", "master"], cwd=e.repo, env=env,
+                       text=True, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        raise AssertionError(f"rebase failed:\n{r.stdout}")
+
+
+def test_remap(e):
+    repo = e.repo
+    e.git("checkout", "-q", "master")
+    e.git("checkout", "-q", "-b", "remap")
+    lines = [f"{n}\n" for n in range(1, 61)]
+
+    def edit(n, value, message):
+        lines[n - 1] = f"{value}\n"
+        return e.commit("data", "".join(lines), message)
+
+    c1 = edit(5, "five", "One")
+    c2 = edit(7, "seven", "Two")
+    c3 = edit(30, "thirty", "Three")
+    c4 = edit(40, "forty", "Four")
+    c5 = edit(50, "fifty", "Five")
+    form = repo / ".git" / "review" / "remap.org"
+    e.run("git", "review-scratch")
+    e.run("git", "review-form", "priority", c3[:7], "A", "-m", "risky")
+    e.run("git", "review-form", "priority", c4[:7], "B", "-m", "middling")
+
+    text = form.read_text()
+    for sha, title in ((c1, "On one"), (c2, "On two"), (c3, "On three"),
+                       (c4, "On four")):
+        text = insert_after(text, "** Comments\n",
+                            f"*** OPEN {title}\nBody of {title}.\n",
+                            subtree_start(text, sha))
+    text = text.replace("* TODO [#A] Three", "* REVIEWED [#A] Three")
+    emacs_save(form, text)
+    inode = form.stat().st_ino
+
+    r = e.run("git", "review-form", "remap")
+    check("nothing to remap" in r.stdout and form.read_text() == text,
+          "remap with nothing stale leaves the form alone")
+
+    # Fold Two into One, reword Five, and change Four's content; Three
+    # only gets a new hash.
+    rebase(e, "2s/^pick/fixup/;4s/^pick/edit/")
+    lines[39] = "forty!\n"
+    (repo / "data").write_text("".join(lines).replace("fifty\n", "50\n"))
+    e.git("commit", "-q", "-a", "--amend", "--no-edit")
+    e.git("rebase", "--continue")
+    e.git("commit", "-q", "--amend", "-m", "Five, reworded")
+    new_five, new_four, new_three, new_one = (
+        e.git("rev-list", "master..HEAD").split())
+    (repo / "data").write_text("".join(lines).replace("1\n", "one\n", 1))
+    e.git("commit", "-q", "-a", f"--fixup={new_one}")
+
+    before = form.read_text()
+    r = e.run("git", "review-form", "remap", "-n")
+    check(f"archived {c1[:7]} under {new_one[:7]}" in r.stdout
+          and f"archived {c2[:7]} at document level" in r.stdout
+          and f"archived {c4[:7]} under {new_four[:7]}" in r.stdout
+          and f"rehashed {c3[:7]} -> {new_three[:7]}" in r.stdout
+          and f"rehashed {c5[:7]} -> {new_five[:7]}" in r.stdout,
+          "remap -n reports each commit's outcome")
+    check(form.read_text() == before, "remap -n writes nothing")
+
+    lf = lock(form)
+    r = e.run("git", "review-form", "remap", ok=False)
+    check(r.returncode != 0 and "unsaved changes" in r.stderr
+          and form.read_text() == before,
+          "remap refuses while the Emacs lockfile exists")
+    lf.unlink()
+
+    e.run("git", "review-form", "remap")
+    new = form.read_text()
+    check(form.stat().st_ino == inode, "remap keeps the inode")
+    heads = re.findall(r"^\* (.*)$", new, re.M)
+    check(heads == ["Branch notes", "TODO Five, reworded",
+                    "TODO Four", "REVIEWED [#A] Three", "TODO One", "Archive"],
+          "top-level headings follow the branch, Archive last")
+    check("fixup!" not in new, "a pending fixup gets no heading")
+    head = e.git("rev-parse", "HEAD")
+    check(f":HEAD: {head}\n" in new, "remap updates :HEAD:")
+
+    i = new.index(f":COMMIT: {new_three}\n")
+    check(f"::{new_three}][" in new[i:i + 200]
+          and "*** OPEN On three\n" in new[i:new.index("* TODO One")]
+          and c3 not in new, "a rehashed commit keeps its subtree")
+    check(f":COMMIT: {new_five}\n" in new, "a reword rehashes the commit")
+
+    i = new.index(f":COMMIT: {new_four}\n")
+    sub_ = new[i:new.index("* REVIEWED [#A] Three")]
+    check("** Archive\n" in sub_ and "*** TODO [#B] Four\n" in sub_
+          and "***** OPEN On four\n" in sub_ and "Body of On four.\n" in sub_
+          and f":COMMIT: {c4}\n" in sub_ and ":ARCHIVED: [" in sub_
+          and "Priority: middling" in sub_,
+          "a changed commit's old subtree is archived under the new heading")
+    check("* TODO Four\n" in new, "the replacement heading has no cookie")
+
+    i = new.index("\n* Archive\n")
+    check("** TODO Two\n" in new[i:] and "**** OPEN On two\n" in new[i:],
+          "a commit with no replacement goes to the document-level Archive")
+
+    r = e.run("git", "review-form", "status")
+    check("stale" not in r.stdout, "remap clears stale")
+    check(re.search(rf"^\s+{c4[:7]}/1\s+OPEN\s+On four$", r.stdout, re.M)
+          and re.search(rf"^\s+{c2[:7]}/1\s+OPEN\s+On two$", r.stdout, re.M),
+          "status lists archived comments under their old addresses")
+    check("comments: 4 (4 OPEN)" in r.stdout, "status counts archived comments")
+    check("commits: 1 REVIEWED, 3 TODO" in r.stdout,
+          "archived commits are not counted as commits under review")
+
+    text = re.sub(r"^\* TODO ", "* REVIEWED ", new, flags=re.M)
+    emacs_save(form, text)
+    e.run("git", "review-form", "reply", f"{new_three[:7]}/1", "--author",
+          "tv", "--state", "REJECTED", "--as-reviewer", "-m", "x")
+    r = e.run("git", "review-form", "reply", f"{c4[:7]}/1", "--author",
+              "claude", "--state", "IMPLEMENTED", "-m", "Done.")
+    check("On four" in r.stdout, "reply resolves an archived address")
+    check("****** Response claude" in form.read_text(),
+          "a reply nests under the archived comment")
+    r = e.run("git", "review-form", "status", "--gate", ok=False)
+    check(r.returncode == 1, "--gate holds on an archived OPEN comment")
+    r = e.run("git", "review-form", "priority", c4[:7], "A", "-m", "x", ok=False)
+    check(r.returncode != 0, "priority refuses an archived commit")
+
+    # A second rewrite keeps the first round's archive.
+    e.git("reset", "-q", "--hard", new_five)
+    rebase(e, "1s/^pick/edit/")
+    text = (repo / "data").read_text().replace("10\n", "ten\n", 1)
+    (repo / "data").write_text(text)
+    e.git("commit", "-q", "-a", "--amend", "-m", "One, renamed")
+    e.git("rebase", "--continue")
+    r = e.run("git", "review-form", "remap")
+    check("added" in r.stdout and "One, renamed" in r.stdout,
+          "a commit with no predecessor gets a fresh heading")
+    new = form.read_text()
+    check(new.count("\n* Archive\n") == 1 and "** REVIEWED One\n" in new
+          and "** TODO Two\n" in new,
+          "a later remap appends to the existing Archive")
+    check(re.search(rf"^\s+{c1[:7]}/1\s+OPEN\s+On one$",
+                    e.run("git", "review-form", "status").stdout, re.M),
+          "a nested archived comment keeps its address")
 
 
 if __name__ == "__main__":

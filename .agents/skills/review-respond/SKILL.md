@@ -50,8 +50,11 @@ in this session (e.g. "just implement all of them").
 5. Implement the agreed set, oldest commit first:
    - For each accepted or modified comment, make the change and commit it
      as `git commit --fixup=<COMMIT>`, where `<COMMIT>` is the `:COMMIT:`
-     of the commit subtree the comment is under. One fixup commit per
-     comment, so the reviewer can diff each response on its own. Then
+     of the top-level commit subtree the comment is under, which for an
+     archived comment is the heading holding the Archive subheading, not
+     the archived commit. A comment in the document-level Archive has no
+     such commit; ask the user where the change belongs. One fixup commit
+     per comment, so the reviewer can diff each response on its own. Then
      reply:
 
      ```
@@ -88,12 +91,35 @@ in this session (e.g. "just implement all of them").
   changes in the reviewer's Emacs. Tell the user and wait for them to save.
   Never delete a `.#*` file.
 - Never amend, rebase, or otherwise rewrite commits while the review is
-  open; answer only with `--fixup` commits. The form's `:COMMIT:` values
-  and orgit-blob links assume the reviewed commits stay on the branch.
+  open unless the user asks you to; answer only with `--fixup` commits.
   The user folds the fixups with `git rebase -i --autosquash` once the
   review is settled, or asks you to (see below).
-- If `status` flags a commit `stale`, history was rewritten mid-review
-  and the form no longer matches the branch. Stop and tell the user.
+- If `status` flags a commit `stale` and you did not just make a rewrite
+  the user asked for, the form no longer matches the branch. Stop and
+  tell the user.
+
+## Rewriting mid-review
+
+When the user asks you to rewrite the branch while the review is open,
+make the rewrite, then run `git review-form remap -n`, check its plan, and
+run `git review-form remap` before any further `reply`. It writes through
+the same lock and inode rules as `reply`, and each commit lands in one of
+three places:
+
+- Its changed lines survive (same `-U0` patch-id, so a reword or a move
+  counts): the subtree stays, with `:COMMIT:`, link and title updated.
+- Same subject, other changes: a new `TODO` heading, with the old subtree
+  moved verbatim under its `** Archive` subheading.
+- Neither, or a subject several commits share: the old subtree moves under
+  the `* Archive` heading at the end of the form.
+
+Comments, keywords, cookies and Revised message blocks stay in the archived
+subtree and are not carried to the new heading. A comment keeps its
+`<old short sha>/<n>` address, and `status` and `--gate` still count it.
+Links inside archived subtrees are left as they are; some may stop
+resolving. Leave a Revised message for the final fold; if an archived
+subtree holds a non-empty block when you fold, tell the user rather than
+applying it.
 
 ## Applying the Revised messages
 

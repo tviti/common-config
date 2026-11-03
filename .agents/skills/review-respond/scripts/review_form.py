@@ -5,7 +5,12 @@ Installed on PATH as `git-review-form`, so it runs as `git review-form`.
 `reply` answers a reviewer's comment; `priority` sets a commit heading's
 org priority cookie ([#A] most attention to [#C] least) and the
 "Priority: <reason>" paragraph under its orgit-rev link, filled to the
-form's fill-column.
+form's fill-column. `remap` brings the form back in line with the branch
+after a rewrite: a commit whose changed lines survive keeps its subtree under
+the new hash; a commit with the same subject but other changes gets a fresh
+heading with the old subtree under its Archive subheading; anything else goes
+under a document-level Archive heading. Archived comments keep their
+`<old short sha>/<n>` addresses, and `status` and `reply` still reach them.
 
 Every edit is a line-range splice on the file's original text; nothing is
 re-serialized, so the reviewer's formatting survives untouched. Every write
@@ -132,6 +137,11 @@ FILL_COLUMN_RE = re.compile(r"-\*-.*?\bfill-column:[ \t]*(\d+)")
 PARA_END_RE = re.compile(r"^\s*(:|#\+|\*+ )")
 PRIORITY_TIERS = ("A", "B", "C")
 REASON_PREFIX = "Priority: "
+ARCHIVE = "Archive"
+# Fixups await folding, so they are not commits under review.
+FIXUP_RE = re.compile(r"(fixup|squash|amend)! ")
+ORGIT_REV_RE = re.compile(r"^(\[\[orgit-rev:.*::)[0-9a-fA-F]+(\]\[)"
+                          r"[0-9a-fA-F]+(\]\].*)$", re.S)
 
 
 class Node:
@@ -158,6 +168,12 @@ class Node:
             if c.title == title and c.keyword is None:
                 return c
         return None
+
+    def walk(self):
+        """This node and every heading below it."""
+        yield self
+        for c in self.children:
+            yield from c.walk()
 
     def heading(self, keyword=None, priority=None, nl="\n"):
         """The heading line, with keyword and cookie overridden if given."""
@@ -261,6 +277,26 @@ class Form:
     def commits(self):
         return [c for c in self.root.children if c.prop("COMMIT")]
 
+    def archive(self):
+        """The document-level Archive heading, if there is one."""
+        for c in self.root.children:
+            if c.title == ARCHIVE and c.keyword is None:
+                return c
+        return None
+
+    def archived(self, under=None):
+        """Commit subtrees below an Archive heading, at any depth."""
+        found = []
+
+        def visit(node, inside):
+            for c in node.children:
+                if inside and c.prop("COMMIT"):
+                    found.append(c)
+                visit(c, inside or (c.title == ARCHIVE and c.keyword is None))
+
+        visit(under or self.root, False)
+        return found
+
     def comments(self, commit):
         box = commit.child("Comments")
         return box.children if box else []
@@ -280,13 +316,13 @@ class Form:
                                               else None)
         return author
 
-    def find_commit(self, key):
+    def find_commit(self, key, archived=False):
         """The commit subtree whose :COMMIT: starts with key."""
         if not re.fullmatch(r"[0-9a-fA-F]{4,40}", key):
             raise Refused(f"bad commit {key!r}; want a (short) sha")
         key = key.lower()
-        hits = [c for c in self.commits()
-                if c.prop("COMMIT").lower().startswith(key)]
+        pool = self.commits() + (self.archived() if archived else [])
+        hits = [c for c in pool if c.prop("COMMIT").lower().startswith(key)]
         if not hits:
             raise Refused(f"no commit {key} in {self.path}")
         if len(hits) > 1:
@@ -302,7 +338,7 @@ class Form:
         if key == "notes":
             commit, comments = self.branch_notes(), self.note_comments()
         else:
-            commit = self.find_commit(key)
+            commit = self.find_commit(key, archived=True)
             comments = self.comments(commit)
         if not 1 <= n <= len(comments):
             raise Refused(f"{addr}: {len(comments)} comment(s) there")
@@ -379,6 +415,13 @@ def cmd_status(a):
             cookie = f"[#{c.priority}] " if c.priority else ""
             print(f"    {prefix}/{n:<3} {kw:<11} {cookie}{c.title}{tail}")
 
+    def show_archived(commits):
+        for c in commits:
+            sha = c.prop("COMMIT")
+            cookie = f"[#{c.priority}] " if c.priority else ""
+            print(f"  archived {short(sha)} {cookie}{c.title}")
+            show_comments(short(sha), form.comments(c))
+
     if form.note_comments():
         print("Branch notes")
         show_comments("notes", form.note_comments())
@@ -396,6 +439,11 @@ def cmd_status(a):
         cookie = f"[#{c.priority}]" if c.priority else "-"
         print(f"{kw:<9} {short(sha)} {cookie:<4} {c.title}{suffix}")
         show_comments(short(sha), form.comments(c))
+        show_archived(form.archived(c))
+    if form.archive() and form.archived():
+        print("Archive")
+        show_archived([c for c in form.archived()
+                       if c in set(form.archive().walk())])
 
     def fmt(counts):
         return ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "0"
@@ -520,6 +568,200 @@ def cmd_priority(a):
     return 0
 
 
+def is_ancestor(rev, of):
+    return subprocess.run(["git", "merge-base", "--is-ancestor", rev, of],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def patch_id(sha):
+    """Patch-id of the changed lines alone.
+
+    -U0 keeps context out of the hash, so an edit to a neighbouring line
+    does not read as a change to this commit. None for an empty commit or
+    one git no longer has.
+    """
+    show = subprocess.run(["git", "show", "-U0", "--format=", sha],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if show.returncode != 0:
+        return None
+    out = subprocess.run(["git", "patch-id", "--stable"], input=show.stdout,
+                         stdout=subprocess.PIPE).stdout.split()
+    return out[0].decode() if out else None
+
+
+def pair(olds, news, old_key, new_key):
+    """Pair items whose key is held by exactly one item on each side."""
+    left, right = {}, {}
+    for o in olds:
+        left.setdefault(old_key(o), []).append(o)
+    for n in news:
+        right.setdefault(new_key(n), []).append(n)
+    return {os_[0]: right[k][0] for k, os_ in left.items()
+            if k is not None and len(os_) == 1 and len(right.get(k, [])) == 1}
+
+
+def remap_base(notes, given):
+    """The base of the rewritten range."""
+    if given:
+        return git("rev-parse", "--verify", f"{given}^{{commit}}")
+    base = notes.prop("BASE")
+    if base == "(root commit)":
+        return base
+    if not is_ancestor(base, "HEAD"):
+        raise Refused(f"the form's base {short(base)} is not an ancestor of "
+                      "HEAD; pass --base")
+    for branch in ("master", "main"):
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet",
+                           f"refs/heads/{branch}"],
+                          stdout=subprocess.DEVNULL).returncode == 0:
+            fork = git("merge-base", branch, "HEAD")
+            # A rebase onto a newer master moves the fork point forward.
+            return fork if is_ancestor(base, fork) else base
+    return base
+
+
+def spaced(lines):
+    """A copy of lines ending in a newline and a blank line."""
+    lines = list(lines)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    if lines and lines[-1].strip():
+        lines.append("\n")
+    return lines
+
+
+def rehashed(form, c, sha, subject):
+    """c's subtree, verbatim except for the hash, its link and the title."""
+    old = c.prop("COMMIT")
+    lines = form.lines[c.start:c.end]
+    i = c.props["COMMIT"][1] - c.start
+    lines[i] = lines[i].replace(old, sha)
+    if subject != c.title:
+        c.title = subject
+        lines[0] = c.heading(nl=line_end(lines[0]))
+    for i in range((c.props_end or c.planning_end) - c.start,
+                   c.section_end - c.start):
+        m = ORGIT_REV_RE.match(lines[i])
+        if m and old in lines[i]:
+            lines[i] = (f"{m.group(1)}{sha}{m.group(2)}"
+                        f"{git('rev-parse', '--short', sha)}{m.group(3)}")
+            break
+    return spaced(lines)
+
+
+def archived_lines(form, c, depth, ts):
+    """c's subtree, demoted by depth and stamped with when it was archived."""
+    lines = form.lines[c.start:c.end]
+    for node in c.walk():
+        lines[node.start - c.start] = "*" * depth + lines[node.start - c.start]
+    end = c.props_end - 1 - c.start
+    lines.insert(end, f":ARCHIVED: {ts}{line_end(lines[end])}")
+    return spaced(lines)
+
+
+def fresh_subtree(sha, with_diff):
+    """The subtree `git review-scratch` writes for sha."""
+    args = ["review-scratch", "--stdout"]
+    args += ["--diff"] if with_diff else []
+    out = git(*args, f"{sha}^!").splitlines(keepends=True)
+    start = next(i for i, ln in enumerate(out) if ln.startswith("* TODO "))
+    return spaced(out[start:])
+
+
+def cmd_remap(a):
+    path = default_form(a.form)
+    check_unlocked(path)
+    form = Form(path)
+    notes = form.branch_notes()
+    if notes is None:
+        raise Refused(f"{path} has no Branch notes heading")
+    base = remap_base(notes, a.base)
+    shas = range_shas(base)
+    commits = form.commits()
+    live = {c.prop("COMMIT"): c for c in commits}
+    stale = [c for c in commits if c.prop("COMMIT") not in set(shas)]
+    if not stale:
+        print("no stale commits; nothing to remap")
+        return 0
+
+    subjects = {s: git("log", "-1", "--format=%s", s)
+                for s in shas if s not in live}
+    unclaimed = [s for s in subjects if not FIXUP_RE.match(subjects[s])]
+    same = pair(stale, unclaimed, lambda c: patch_id(c.prop("COMMIT")),
+                patch_id)
+    rest = [c for c in stale if c not in same]
+    left = [s for s in unclaimed if s not in same.values()]
+    replaced = pair(rest, left, lambda c: c.title, subjects.get)
+    orphans = [c for c in rest if c not in replaced]
+    same_by_new = {s: c for c, s in same.items()}
+    replaced_by_new = {s: c for c, s in replaced.items()}
+
+    ts = org_timestamp()
+    with_diff = any(c.child("Diff") for c in commits)
+    chunks, report = [], []
+    for s in shas:
+        if s in live:
+            c = live[s]
+            chunks += spaced(form.lines[c.start:c.end])
+        elif s in same_by_new:
+            c = same_by_new[s]
+            report.append(f"rehashed {short(c.prop('COMMIT'))} -> {short(s)}"
+                          f"  {subjects[s]}")
+            chunks += rehashed(form, c, s, subjects[s])
+        elif s in replaced_by_new:
+            c = replaced_by_new[s]
+            report.append(f"archived {short(c.prop('COMMIT'))} under "
+                          f"{short(s)}  {c.title}")
+            chunks += fresh_subtree(s, with_diff)
+            chunks += [f"** {ARCHIVE}\n", "\n"]
+            chunks += archived_lines(form, c, 2, ts)
+        elif s in unclaimed:
+            report.append(f"added    {short(s)}  {subjects[s]}")
+            chunks += fresh_subtree(s, with_diff)
+
+    tail = []
+    if orphans:
+        box = form.archive()
+        tail = (spaced(form.lines[box.start:box.end]) if box
+                else [f"* {ARCHIVE}\n", "\n"])
+        for c in orphans:
+            report.append(f"archived {short(c.prop('COMMIT'))} at document "
+                          f"level  {c.title}")
+            tail += archived_lines(form, c, 1, ts)
+
+    print("\n".join(report))
+    if a.dry_run:
+        return 0
+
+    lines = list(form.lines)
+
+    def set_prop(name, value):
+        i = notes.props[name.upper()][1]
+        lines[i] = f":{name}: {value}{line_end(lines[i])}"
+
+    if "HEAD" in notes.props:
+        set_prop("HEAD", git("rev-parse", "HEAD"))
+    if base != notes.prop("BASE"):
+        set_prop("BASE", base)
+        if "RANGE" in notes.props:
+            set_prop("RANGE", f"{git('rev-parse', '--short', base)}..HEAD")
+
+    out = lines[:form.root.section_end]
+    placed = False
+    for top in form.root.children:
+        if top.prop("COMMIT"):
+            if not placed:
+                out += chunks
+                placed = True
+        elif top is form.archive() and orphans:
+            continue
+        else:
+            out += spaced(lines[top.start:top.end])
+    write_in_place(path, "".join(out + tail), expected=form.text)
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -560,6 +802,15 @@ def main(argv=None):
     g.add_argument("-F", dest="file", help="file with the reason, - for stdin")
     s.add_argument("form", nargs="?")
     s.set_defaults(fn=cmd_priority)
+
+    s = sub.add_parser("remap",
+                       help="bring the form in line with a rewritten branch")
+    s.add_argument("--base", help="the rewritten range's base, when the "
+                                  "form's own no longer applies")
+    s.add_argument("-n", "--dry-run", action="store_true",
+                   help="print what would change and write nothing")
+    s.add_argument("form", nargs="?")
+    s.set_defaults(fn=cmd_remap)
 
     if argv is None:
         argv = sys.argv[1:]

@@ -41,7 +41,8 @@ The reviewer changes any tier they disagree with in Emacs (`C-c ,`).
 2. Run `git review-form status`. It lists each commit with its keyword,
    short sha, current cookie (`-` if none), and subject, and ends with a
    `priorities:` count. If any commit is flagged `stale`, stop and tell
-   the user; the form no longer matches the branch.
+   the user; the form no longer matches the branch. `git review-form
+   remap` brings it back in line, which is the user's call.
 
 3. Read the project's CLAUDE.md (and AGENTS.md, if present) for what the
    project treats as high-risk: data it stores, jobs that run unattended,
