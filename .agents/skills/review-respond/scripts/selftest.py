@@ -3,8 +3,8 @@
 
 Builds a throwaway repo under $TMPDIR with its own HOME and git config,
 puts both tools on PATH, and walks the whole review flow: generate the
-form, file a comment, reply, answer with a fixup commit, and check that
-an amend mid-review shows up as a stale commit.
+form, set priorities, file a comment, reply, answer with a fixup commit,
+and check that an amend mid-review shows up as a stale commit.
 
     python3 .agents/skills/review-respond/scripts/selftest.py [--keep]
 """
@@ -131,6 +131,8 @@ def run_tests(e):
     check(e.git("review-form", "path") == str(form),
           "review-form path agrees, nested for a / in the branch")
     text = form.read_text()
+    check(text.startswith("# -*- fill-column: 70 -*-\n#+TITLE: "),
+          "first line sets fill-column for Emacs and review-form")
     check("#+STARTUP: logdrawer\n" in text, "header has STARTUP logdrawer")
     check("fold them with `git rebase -i --autosquash` and" in text,
           "header prints the rebase command literally (not run by the heredoc)")
@@ -154,7 +156,8 @@ def run_tests(e):
     check("#+begin_src diff" not in text, "no diff without --diff")
 
     r = e.run("git", "review-scratch", "--stdout")
-    check(r.stdout.startswith("#+TITLE: Review scratch: feat/x\n")
+    check(r.stdout.startswith("# -*- fill-column: 70 -*-\n"
+                              "#+TITLE: Review scratch: feat/x\n")
           and ":COMMIT: " + C in r.stdout, "--stdout emits the form")
     check(form.read_text() == text, "--stdout leaves the file alone")
 
@@ -178,9 +181,112 @@ def run_tests(e):
     check("stale" not in r.stdout, "no commit is stale")
     r = e.run("git", "review-form", "status", "--gate", ok=False)
     check(r.returncode == 1, "status --gate exits 1 with TODO commits")
+    check("priorities: 3 unset" in r.stdout, "status counts unset priorities")
+    check("A preannotator sets them before you start" in text,
+          "header says who owns priority cookies")
+
+    # -- priority ---------------------------------------------------------
+    short_a = e.git("rev-parse", "--short", A)
+    short_b = e.git("rev-parse", "--short", B)
+    link_c = f"[[orgit-rev:~/repo::{C}][{short_c}]]\n"
+    ino = form.stat().st_ino
+    r = e.run("git", "review-form", "priority", short_c, "a", "-m",
+              "Changes what the sync writes.")
+    new = form.read_text()
+    check("Add gamma" in r.stdout and "- -> A" in r.stdout,
+          "priority prints the old and new tier and the subject")
+    check(form.stat().st_ino == ino, "priority writes on the same inode")
+    check(f"* TODO [#A] Add gamma\n:PROPERTIES:\n:COMMIT: {C}\n:END:\n"
+          f"{link_c}\nPriority: Changes what the sync writes.\n\n" in new,
+          "cookie after the keyword, reason a paragraph of its own under "
+          "the link")
+    check(new.replace("* TODO [#A] Add gamma\n", "* TODO Add gamma\n")
+          .replace(f"{link_c}\nPriority: Changes what the sync writes.\n",
+                   link_c) == text,
+          "the rest of the file is byte-identical")
+
+    e.run("git", "review-form", "priority", short_c, "B", "-m",
+          "Priority: Logic, covered by test_gamma.")
+    new = form.read_text()
+    check("* TODO [#B] Add gamma\n" in new
+          and f"{link_c}\nPriority: Logic, covered by test_gamma.\n\n" in new
+          and new.count("Priority: ") == 1,
+          "a second priority replaces cookie and reason; prefix not doubled")
+
+    long_reason = ("Rewrites the retry loop in sync.py fetch_granules, so a "
+                   "timeout now drops the partial batch instead of resuming "
+                   "it on the next pass.")
+    e.run("git", "review-form", "priority", short_c, "A", "-m", long_reason)
+    new = form.read_text()
+    para = new[new.index("Priority: "):].split("\n\n")[0].split("\n")
+    check(len(para) > 1 and all(len(ln) <= 70 for ln in para)
+          and " ".join(para) == "Priority: " + long_reason,
+          "a long reason is filled to the form's fill-column of 70")
+    check(f"{link_c}\nPriority: " in new, "the filled reason keeps its blank "
+          "line under the link")
+    e.run("git", "review-form", "priority", short_c, "B", "-m",
+          "Logic, covered by test_gamma.")
+    new = form.read_text()
+    check(f"{link_c}\nPriority: Logic, covered by test_gamma.\n\n** Original"
+          in new and "fetch_granules" not in new,
+          "replacing a filled reason removes its continuation lines")
+
+    first = new.split("\n", 1)
+    emacs_save(form, "# -*- fill-column: 40 -*-\n" + first[1])
+    e.run("git", "review-form", "priority", short_c, "A", "-m", long_reason)
+    new = form.read_text()
+    para = new[new.index("Priority: "):].split("\n\n")[0].split("\n")
+    check(all(len(ln) <= 40 for ln in para) and len(para) > 3,
+          "the fill-column on the -*- line sets the width")
+
+    old_layout = new.replace(f"{link_c}\nPriority: ", f"{link_c}Priority: ")
+    emacs_save(form, first[0] + "\n" + old_layout.split("\n", 1)[1])
+    e.run("git", "review-form", "priority", short_c, "B", "-m",
+          "Logic, covered by test_gamma.")
+    new = form.read_text()
+    check(f"{link_c}Priority: Logic, covered by test_gamma.\n\n** Original"
+          in new, "a reason directly under the link (older forms) is "
+          "replaced in place")
+    emacs_save(form, text)
+    e.run("git", "review-form", "priority", short_c, "B", "-m",
+          "Logic, covered by test_gamma.")
+
+    (e.root / "reason.txt").write_text("Rename only.\n\n")
+    e.run("git", "review-form", "priority", short_b, "C", "-F",
+          str(e.root / "reason.txt"))
+    text = form.read_text()
+    check("* TODO [#C] Add beta\n" in text and "Priority: Rename only.\n"
+          in text, "priority -F reads the reason from a file")
+
+    for args, what in [(["D", "-m", "x"], "an unknown tier"),
+                       (["A", "-m", ""], "an empty reason"),
+                       (["A", "-m", "one\ntwo"], "a two-line reason"),
+                       (["A", "-m", "Priority: "], "a bare prefix"),
+                       (["A", "-m", "x " * 30 + "* y"],
+                        "a reason that wraps to a heading line")]:
+        r = e.run("git", "review-form", "priority", short_a, *args, ok=False)
+        check(r.returncode != 0 and form.read_text() == text,
+              f"priority refuses {what}")
+    r = e.run("git", "review-form", "priority", "zzzz", "A", "-m", "x",
+              ok=False)
+    check(r.returncode != 0 and form.read_text() == text,
+          "priority refuses a bad sha")
+    lf = lock(form)
+    r = e.run("git", "review-form", "priority", short_a, "A", "-m", "x",
+              ok=False)
+    check(r.returncode != 0 and "unsaved changes" in r.stderr
+          and form.read_text() == text,
+          "priority refuses while the Emacs lockfile exists")
+    lf.unlink()
+
+    r = e.run("git", "review-form", "status")
+    check(re.search(rf"^TODO\s+{short_c} \[#B\] Add gamma$", r.stdout, re.M)
+          and re.search(rf"^TODO\s+{short_a} -\s+Add alpha$", r.stdout, re.M),
+          "status prints the cookie in its own column, title without it")
+    check("priorities: 1 B, 1 C, 1 unset" in r.stdout,
+          "status counts tiers")
 
     # -- reviewer comment and reply -------------------------------------
-    short_b = e.git("rev-parse", "--short", B)
     comment = (f"*** OPEN Rename beta\n"
                f"[[orgit-blob:~/repo::{B}/beta#1][beta:1]]\n"
                "Call it something clearer.\n")
@@ -247,6 +353,20 @@ def run_tests(e):
     check(form.read_bytes() == before, "the refused form is byte-identical")
     check(os.path.lexists(lf), "the lockfile is left in place")
     lf.unlink()
+
+    # -- cookie on a comment ------------------------------------------------
+    text = form.read_text()
+    text = insert_after(text, "** Comments\n",
+                        "*** OPEN [#A] Check alpha\nIt drops data.\n",
+                        subtree_start(text, A))
+    emacs_save(form, text)
+    r = e.run("git", "review-form", "status")
+    check(re.search(rf"^\s+{short_a}/1\s+OPEN\s+\[#A\] Check alpha$",
+                    r.stdout, re.M), "status shows a comment's cookie")
+    r = e.run("git", "review-form", "reply", f"{short_a}/1", "--author",
+              "claude", "--state", "IMPLEMENTED", "-m", "Fixed.")
+    check("*** IMPLEMENTED [#A] Check alpha\n" in form.read_text(),
+          "reply keeps a comment's cookie")
 
     # -- status from a subdirectory ----------------------------------------
     (repo / "sub").mkdir()

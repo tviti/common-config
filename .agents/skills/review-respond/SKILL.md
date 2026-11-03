@@ -22,7 +22,8 @@ in this session (e.g. "just implement all of them").
 ## Protocol
 
 1. Run `git review-form status`. It lists each commit (keyword, short sha,
-   subject, `stale` if the sha is no longer on the branch) and each comment
+   priority cookie or `-`, subject, `stale` if the sha is no longer on the
+   branch) and each comment
    with its address (`<short sha>/<n>`, or `notes/<n>` for comments under
    Branch notes), state, and the author of its last response. Work the
    OPEN comments oldest commit first (the bottom of the list first).
@@ -76,9 +77,13 @@ in this session (e.g. "just implement all of them").
   refuses them without `--as-reviewer`, which is not yours to pass).
 - Never change a commit's `TODO`/`REVIEWED` keyword, never edit the
   reviewer's text, and never write the Revised message blocks.
-- Wrap reply text at 70 columns, matching the reviewer's auto-fill. Do not
-  start a reply line with `*` (org reads it as a heading; `reply` refuses);
-  use `-` for lists.
+- Never change a priority cookie (`[#A]`..`[#C]`) or a `Priority:` line.
+  The review-preannotate pass sets them and the reviewer owns them after;
+  `reply` keeps a comment's cookie on its own.
+- Wrap reply text at the form's fill-column, from the `-*- fill-column:
+  N -*-` on its first line (70 if absent), which the reviewer's auto-fill
+  also uses. Do not start a reply line with `*` (org reads it as a
+  heading; `reply` refuses); use `-` for lists.
 - If `reply` refuses because `.#<form>.org` exists, the form has unsaved
   changes in the reviewer's Emacs. Tell the user and wait for them to save.
   Never delete a `.#*` file.

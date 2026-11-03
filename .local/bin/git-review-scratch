@@ -87,8 +87,12 @@ case "$repo" in
 	"$HOME"/*) repo="~${repo#"$HOME"}" ;;
 esac
 
+# Written into the form's -*- line; git review-form fills to it too.
+fill_column=70
+
 emit() {
 	cat <<EOF
+# -*- fill-column: ${fill_column} -*-
 #+TITLE: Review scratch: ${branch}
 #+DATE: $(date '+[%Y-%m-%d %a]')
 #+STARTUP: logdrawer
@@ -98,16 +102,17 @@ emit() {
 # One subtree per commit, newest first. Read its diff (follow the
 # orgit-rev link under the heading), then:
 #
-#   - Rewrite the message under Revised message. An empty block means the
-#     original stands.
-#   - File each finding under Comments as its own entry, linked to the code
-#     it is about at the reviewed commit:
+#   - Rewrite the message under Revised message. An empty block means
+#     the original stands.
+#   - File each finding under Comments as its own entry, linked to the
+#     code it is about at the reviewed commit:
 #
 #       *** OPEN Short summary
 #       [[orgit-blob:${repo}::<sha>/src/mirror.py#42][src/mirror.py:42]]
 #       What is wrong, and what you want instead.
 #
-#   - Mark the commit REVIEWED once you have been through its whole diff.
+#   - Mark the commit REVIEWED once you have been through its whole
+#     diff.
 #
 # Comments that are not about one commit go under Branch notes.
 #
@@ -119,18 +124,24 @@ emit() {
 #   PUSHBACK -> OPEN | REJECTED    reviewer
 #   any -> OPEN                    reviewer, to reopen
 #
-# The responder writes to this file while you have it open. It refuses to
-# write while this buffer has unsaved changes, so save often; Emacs
-# reverts the buffer to pick up its edits.
+# A commit heading may carry a priority cookie, [#A] (needs the most
+# attention) to [#C] (least), with a "Priority:" paragraph under its
+# link saying why. A preannotator sets them before you start; change
+# them freely. The responder never touches them.
+#
+# The responder writes to this file while you have it open. It refuses
+# to write while this buffer has unsaved changes, so save often; Emacs
+# reverts the buffer to pick up its edits. Text it writes is filled to
+# the fill-column on the first line.
 #
 # Do not rebase or amend the branch while this review is open; the
 # responder answers with fixup commits. Once every comment is settled,
 # fold them with \`git rebase -i --autosquash\` and apply the Revised
 # messages there. For another round, generate a new form.
 #
-# orgit-blob links stay pinned to the reviewed commit. After that final
-# rebase the reviewed commits stay reachable through the reflog for about
-# 30 days, after which such links stop resolving.
+# orgit-blob links stay pinned to the reviewed commit. After that
+# final rebase the reviewed commits stay reachable through the reflog
+# for about 30 days, after which such links stop resolving.
 
 * Branch notes
 :PROPERTIES:

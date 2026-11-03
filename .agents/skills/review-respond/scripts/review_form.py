@@ -2,6 +2,10 @@
 """Read and edit the org review form written by `git review-scratch`.
 
 Installed on PATH as `git-review-form`, so it runs as `git review-form`.
+`reply` answers a reviewer's comment; `priority` sets a commit heading's
+org priority cookie ([#A] most attention to [#C] least) and the
+"Priority: <reason>" paragraph under its orgit-rev link, filled to the
+form's fill-column.
 
 Every edit is a line-range splice on the file's original text; nothing is
 re-serialized, so the reviewer's formatting survives untouched. Every write
@@ -15,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -28,6 +33,8 @@ COMMENT_STATES = {"OPEN", "PUSHBACK", "IMPLEMENTED", "MODIFIED", "REJECTED"}
 # States only the reviewer may set.
 REVIEWER_STATES = {"OPEN", "REJECTED"}
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+# Emacs' default, for a form without a fill-column on its -*- line.
+DEFAULT_FILL_COLUMN = 70
 
 
 class Refused(Exception):
@@ -117,15 +124,22 @@ def org_timestamp(t=None):
 # ---------------------------------------------------------------- parser
 
 HEADING_RE = re.compile(r"^(\*+) (.*?)[ \t]*$")
+PRIORITY_RE = re.compile(r"\[#([A-Z0-9]+)\](?:[ \t]+|$)")
 PLANNING_RE = re.compile(r"^\s*(SCHEDULED|DEADLINE|CLOSED):")
 PROP_RE = re.compile(r"^\s*:([^:\s]+):[ \t]*(.*?)[ \t]*$")
+FILL_COLUMN_RE = re.compile(r"-\*-.*?\bfill-column:[ \t]*(\d+)")
+# Lines that end an org paragraph besides a blank line.
+PARA_END_RE = re.compile(r"^\s*(:|#\+|\*+ )")
+PRIORITY_TIERS = ("A", "B", "C")
+REASON_PREFIX = "Priority: "
 
 
 class Node:
-    def __init__(self, level, keyword, title, start):
+    def __init__(self, level, keyword, title, start, priority=None):
         self.level = level
         self.keyword = keyword
-        self.title = title
+        self.priority = priority    # cookie letter, e.g. "A", or None
+        self.title = title          # without keyword or cookie
         self.start = start          # index of the heading line
         self.end = None             # exclusive end of the whole subtree
         self.section_end = None     # exclusive end before the first child
@@ -145,6 +159,13 @@ class Node:
                 return c
         return None
 
+    def heading(self, keyword=None, priority=None, nl="\n"):
+        """The heading line, with keyword and cookie overridden if given."""
+        parts = ["*" * self.level, keyword or self.keyword,
+                 f"[#{priority or self.priority}]"
+                 if priority or self.priority else None, self.title]
+        return " ".join(p for p in parts if p).rstrip() + nl
+
 
 class Form:
     def __init__(self, path):
@@ -154,6 +175,11 @@ class Form:
         self.keywords = self._keywords()
         self.root = Node(0, None, "", -1)
         self._parse()
+
+    def fill_column(self):
+        """fill-column from the -*- line, which Emacs reads only on line 1."""
+        m = FILL_COLUMN_RE.search(self.lines[0]) if self.lines else None
+        return int(m.group(1)) if m else DEFAULT_FILL_COLUMN
 
     def _keywords(self):
         found = []
@@ -180,7 +206,12 @@ class Form:
             if parts and parts[0] in self.keywords:
                 keyword = parts[0]
                 rest = parts[1] if len(parts) > 1 else ""
-            node = Node(level, keyword, rest, i)
+            priority = None
+            pm = PRIORITY_RE.match(rest)
+            if pm:
+                priority = pm.group(1)
+                rest = rest[pm.end():]
+            node = Node(level, keyword, rest, i, priority)
             while stack[-1].level >= level:
                 done = stack.pop()
                 done.end = i
@@ -249,6 +280,19 @@ class Form:
                                               else None)
         return author
 
+    def find_commit(self, key):
+        """The commit subtree whose :COMMIT: starts with key."""
+        if not re.fullmatch(r"[0-9a-fA-F]{4,40}", key):
+            raise Refused(f"bad commit {key!r}; want a (short) sha")
+        key = key.lower()
+        hits = [c for c in self.commits()
+                if c.prop("COMMIT").lower().startswith(key)]
+        if not hits:
+            raise Refused(f"no commit {key} in {self.path}")
+        if len(hits) > 1:
+            raise Refused(f"{key} is ambiguous in {self.path}")
+        return hits[0]
+
     def resolve(self, addr):
         """Map `<short sha>/<n>` or `notes/<n>` to (commit, comment)."""
         m = re.fullmatch(r"([0-9a-fA-F]{4,40}|notes)/(\d+)", addr)
@@ -258,13 +302,7 @@ class Form:
         if key == "notes":
             commit, comments = self.branch_notes(), self.note_comments()
         else:
-            hits = [c for c in self.commits()
-                    if c.prop("COMMIT").lower().startswith(key)]
-            if not hits:
-                raise Refused(f"no commit {key} in {self.path}")
-            if len(hits) > 1:
-                raise Refused(f"{key} is ambiguous in {self.path}")
-            commit = hits[0]
+            commit = self.find_commit(key)
             comments = self.comments(commit)
         if not 1 <= n <= len(comments):
             raise Refused(f"{addr}: {len(comments)} comment(s) there")
@@ -286,6 +324,22 @@ def splice(lines, edits):
             out[-1] += "\n"
         out[idx:idx + count] = new
     return "".join(out)
+
+
+def line_end(line):
+    return line[len(line.rstrip("\r\n")):] or "\n"
+
+
+def read_body(a):
+    """The -m / -F text as lines, trailing blank lines dropped."""
+    if a.file is not None:
+        text = sys.stdin.read() if a.file == "-" else read_text(a.file)
+    else:
+        text = a.message
+    body = text.splitlines()
+    while body and not body[-1].strip():
+        body.pop()
+    return body
 
 
 def default_form(arg):
@@ -311,7 +365,7 @@ def cmd_status(a):
     notes = form.branch_notes()
     base = notes.prop("BASE") if notes else None
     in_range = set(range_shas(base))
-    commit_counts, comment_counts = {}, {}
+    commit_counts, comment_counts, priority_counts = {}, {}, {}
     pending = False
 
     def show_comments(prefix, comments):
@@ -322,7 +376,8 @@ def cmd_status(a):
             pending |= kw in COMMENT_PENDING
             who = form.last_response_author(c)
             tail = f"  (last response: {who})" if who else ""
-            print(f"    {prefix}/{n:<3} {kw:<11} {c.title}{tail}")
+            cookie = f"[#{c.priority}] " if c.priority else ""
+            print(f"    {prefix}/{n:<3} {kw:<11} {cookie}{c.title}{tail}")
 
     if form.note_comments():
         print("Branch notes")
@@ -336,7 +391,10 @@ def cmd_status(a):
         if sha not in in_range:
             flags.append("stale")
         suffix = f"  [{', '.join(flags)}]" if flags else ""
-        print(f"{kw:<9} {short(sha)} {c.title}{suffix}")
+        pri = c.priority or "unset"
+        priority_counts[pri] = priority_counts.get(pri, 0) + 1
+        cookie = f"[#{c.priority}]" if c.priority else "-"
+        print(f"{kw:<9} {short(sha)} {cookie:<4} {c.title}{suffix}")
         show_comments(short(sha), form.comments(c))
 
     def fmt(counts):
@@ -344,6 +402,7 @@ def cmd_status(a):
 
     ncomments = sum(comment_counts.values())
     print(f"\ncommits: {fmt(commit_counts)}")
+    print(f"priorities: {fmt(priority_counts)}")
     print(f"comments: {ncomments}" +
           (f" ({fmt(comment_counts)})" if ncomments else ""))
     if a.gate and pending:
@@ -365,13 +424,7 @@ def cmd_reply(a):
     if state in REVIEWER_STATES and not a.as_reviewer:
         raise Refused(f"{state} is the reviewer's to set; pass --as-reviewer "
                       "if you are the reviewer")
-    if a.file is not None:
-        text = sys.stdin.read() if a.file == "-" else read_text(a.file)
-    else:
-        text = a.message
-    body = text.splitlines()
-    while body and not body[-1].strip():
-        body.pop()
+    body = read_body(a)
     if not body:
         raise Refused("empty reply")
     for n, ln in enumerate(body, 1):
@@ -407,14 +460,63 @@ def cmd_reply(a):
         else:
             where = c.props_end or c.planning_end
             edits.append((where, 0, [":LOGBOOK:\n", log, ":END:\n"]))
-        heading = form.lines[c.start]
-        nl = heading[len(heading.rstrip("\r\n")):] or "\n"
-        new_heading = f"{'*' * c.level} {state} {c.title}".rstrip() + nl
-        edits.append((c.start, 1, [new_heading]))
+        edits.append((c.start, 1, [c.heading(keyword=state,
+                                             nl=line_end(form.lines[c.start]))]))
     # Listed last so, at a shared index, it lands after the LOGBOOK.
     edits.append((at, 0, response))
     write_in_place(path, splice(form.lines, edits), expected=form.text)
     print(f"{a.addr}: {old or '-'} -> {state}  {c.title}")
+    return 0
+
+
+def cmd_priority(a):
+    path = default_form(a.form)
+    tier = a.tier.upper()
+    if tier not in PRIORITY_TIERS:
+        raise Refused(f"unknown tier {a.tier}; one of "
+                      f"{', '.join(PRIORITY_TIERS)}")
+    body = read_body(a)
+    if not body:
+        raise Refused("empty reason")
+    if len(body) > 1:
+        raise Refused("the reason must be one line")
+    reason = re.sub(r"^priority:\s*", "", body[0].strip(), flags=re.I)
+    if not reason:
+        raise Refused("empty reason")
+
+    check_unlocked(path)
+    form = Form(path)
+    c = form.find_commit(a.sha)
+    nl = line_end(form.lines[c.start])
+    para = textwrap.wrap(REASON_PREFIX + reason, form.fill_column(),
+                         break_long_words=False, break_on_hyphens=False)
+    for ln in para[1:]:
+        if HEADING_RE.match(ln):
+            raise Refused(f"the reason wraps to a line starting with '*', "
+                          f"which org reads as a heading: {ln!r}; reword it")
+    para = [ln + nl for ln in para]
+    edits = [(c.start, 1, [c.heading(priority=tier, nl=nl)])]
+    body_start = c.props_end or c.planning_end
+    old_reason = link = None
+    for i in range(body_start, c.section_end):
+        if old_reason is None and form.lines[i].startswith(REASON_PREFIX):
+            old_reason = i
+        if link is None and form.lines[i].startswith("[[orgit-rev:"):
+            link = i
+    if old_reason is not None:
+        # Replace the whole paragraph, continuation lines included.
+        end = old_reason + 1
+        while (end < c.section_end and form.lines[end].strip()
+               and not PARA_END_RE.match(form.lines[end])):
+            end += 1
+        edits.append((old_reason, end - old_reason, para))
+    elif link is not None:
+        # Its own paragraph, so M-q on it leaves the link line alone.
+        edits.append((link + 1, 0, [nl] + para))
+    else:
+        edits.append((body_start, 0, para))
+    write_in_place(path, splice(form.lines, edits), expected=form.text)
+    print(f"{short(c.prop('COMMIT'))}: {c.priority or '-'} -> {tier}  {c.title}")
     return 0
 
 
@@ -447,6 +549,17 @@ def main(argv=None):
                    help="allow the reviewer-owned states OPEN and REJECTED")
     s.add_argument("form", nargs="?")
     s.set_defaults(fn=cmd_reply)
+
+    s = sub.add_parser("priority",
+                       help="set a commit's priority cookie and reason line")
+    s.add_argument("sha", help="the commit, as status prints it")
+    s.add_argument("tier", help=f"one of {', '.join(PRIORITY_TIERS)}")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("-m", dest="message",
+                   help="the reason, one line; written filled")
+    g.add_argument("-F", dest="file", help="file with the reason, - for stdin")
+    s.add_argument("form", nargs="?")
+    s.set_defaults(fn=cmd_priority)
 
     if argv is None:
         argv = sys.argv[1:]
