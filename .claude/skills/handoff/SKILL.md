@@ -85,11 +85,23 @@ Keep the epistemic register honest — the recipient will act on this, and false
 
 ## Finishing
 
-Default output path is `~/.claude-handoffs/<repo-name>/YYYY-MM-DD-<short-slug>.md` — a dedicated user-level directory, outside both the working repo and Claude Code's own managed state under `~/.claude/`. `<repo-name>` is the current repository's directory name (basename of the git root), which keeps handoffs from different projects from blending together in one flat listing. A handoff is transient working material for a later session or agent, not checked-in documentation, so it does not belong in the repo. Create the directory (and the `<repo-name>` subdirectory) if needed. If the user named a path, use theirs.
+Default output path is `~/.claude-handoffs/<repo-name>/YYYY-MM-DD-<short-slug>.md` — a dedicated user-level directory, outside both the working repo and Claude Code's own managed state under `~/.claude/`. `<repo-name>` is the current repository's directory name (basename of the git root), which keeps handoffs from different projects from blending together in one flat listing. Outside a repository, use the repository the handoff is about; failing that, the working directory's basename. A handoff is transient working material for a later session or agent, not checked-in documentation, so it does not belong in the repo. Create the directory (and the `<repo-name>` subdirectory) if needed. If the user named a path, use theirs.
 
-Then print two things and stop:
+Then deliver it according to who the recipient is.
+
+**A live Claude session** — the arguments name a session ID or session name, or ask to send or hand it to a session. Run `ListAgents` and find the row whose name or `[ref]` matches; an ID like `4476bc` is the ref, and the message is addressed to the row's name. Send it with `SendMessage`, containing:
+
+- A first line saying what this is and what to do. The recipient's human sees only that line as a preview, and a session in a different permission mode holds the message for their approval on that preview alone.
+- The document's absolute path. `@path` attaches nothing in a cross-session message; the recipient reads the file with its own tool.
+- The bottom line and the `Given` constraints, inline, so the recipient can triage before opening the file.
+
+A cloud or Remote Control session on another machine cannot read the local file: send the whole document inline instead.
+
+Report the outcome: sent to `<name> [ref]` (in its inbox, which is not the same as read), held for its user's approval, or no matching session along with the sessions that were listed. With no match, fall back to the case below.
+
+**Anyone else** — a person, a future session, an agent not yet running. Print two things:
 
 1. The path.
 2. A one-line seed prompt for starting the recipient, e.g. `Read handoffs/2026-08-03-cache-staleness.md. Design a repair for the stale-read bug it describes.`
 
-Don't summarize the document back in chat — the user was here for all of it.
+Either way, stop there, and don't summarize the document back in chat — the user was here for all of it.
