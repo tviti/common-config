@@ -8,9 +8,11 @@ org priority cookie ([#A] most attention to [#C] least) and the
 form's fill-column. `remap` brings the form back in line with the branch
 after a rewrite: a commit whose changed lines survive keeps its subtree under
 the new hash; a commit with the same subject but other changes gets a fresh
-heading with the old subtree under its Archive subheading; anything else goes
-under a document-level Archive heading. Archived comments keep their
-`<old short sha>/<n>` addresses, and `status` and `reply` still reach them.
+heading with the old subtree under its Archive subheading, minus the comments
+that are not REJECTED, which move to the fresh heading's Comments and take its
+`<short sha>/<n>` addresses; anything else goes under a document-level Archive
+heading, comments included. `status` and `reply` still reach archived comments
+at `<old short sha>/<n>`.
 
 Every edit is a line-range splice on the file's original text; nothing is
 re-serialized, so the reviewer's formatting survives untouched. Every write
@@ -184,9 +186,9 @@ class Node:
 
 
 class Form:
-    def __init__(self, path):
+    def __init__(self, path, text=None):
         self.path = Path(path)
-        self.text = read_text(path)
+        self.text = read_text(path) if text is None else text
         self.lines = self.text.splitlines(keepends=True)
         self.keywords = self._keywords()
         self.root = Node(0, None, "", -1)
@@ -660,6 +662,52 @@ def archived_lines(form, c, depth, ts):
     return spaced(lines)
 
 
+def promoted(form, c, level):
+    """c's subtree with its heading moved up to level."""
+    lines = form.lines[c.start:c.end]
+    for node in c.walk():
+        i = node.start - c.start
+        lines[i] = lines[i][c.level - level:]
+    return spaced(lines)
+
+
+def lift_comments(form):
+    """Move comments that are not REJECTED out of each nested Archive.
+
+    They still await the reviewer, so they belong in the Comments of the
+    heading that replaced their commit. Returns the new text and a report.
+    """
+    edits, report = [], []
+    for commit in form.commits():
+        box = commit.child("Comments")
+        n = len(form.comments(commit))
+        for old in form.archived(commit):
+            for k, c in enumerate(form.comments(old), 1):
+                if c.keyword == "REJECTED":
+                    continue
+                to = short(commit.prop("COMMIT"))
+                if box is None:
+                    raise Refused(f"{to} has no Comments heading")
+                n += 1
+                report.append(f"moved    {short(old.prop('COMMIT'))}/{k} -> "
+                              f"{to}/{n}  {c.title}")
+                edits.append((box.end, 0, promoted(form, c, box.level + 1)))
+                edits.append((c.start, c.end - c.start, []))
+    return splice(form.lines, edits), report
+
+
+def revised_warning(form, c):
+    """A report line if c's Revised message block is not empty."""
+    box = c.child("Revised message")
+    body = [ln for ln in form.lines[box.start + 1:box.end] if ln.strip()
+            and ln.strip() not in ("#+begin_example", "#+end_example")
+            ] if box else []
+    if body:
+        return [f"warning  {short(c.prop('COMMIT'))} has a Revised message; "
+                "it stays archived"]
+    return []
+
+
 def fresh_subtree(sha, with_diff):
     """The subtree `git review-scratch` writes for sha."""
     args = ["review-scratch", "--stdout"]
@@ -681,10 +729,22 @@ def cmd_remap(a):
     commits = form.commits()
     live = {c.prop("COMMIT"): c for c in commits}
     stale = [c for c in commits if c.prop("COMMIT") not in set(shas)]
-    if not stale:
+    report = []
+    text = (remapped(form, notes, base, shas, live, stale, report) if stale
+            else form.text)
+    text, moved = lift_comments(Form(path, text))
+    report += moved
+    if not report:
         print("no stale commits; nothing to remap")
         return 0
+    print("\n".join(report))
+    if not a.dry_run:
+        write_in_place(path, text, expected=form.text)
+    return 0
 
+
+def remapped(form, notes, base, shas, live, stale, report):
+    """The form's text with stale commits replaced, reporting each outcome."""
     subjects = {s: git("log", "-1", "--format=%s", s)
                 for s in shas if s not in live}
     unclaimed = [s for s in subjects if not FIXUP_RE.match(subjects[s])]
@@ -698,8 +758,8 @@ def cmd_remap(a):
     replaced_by_new = {s: c for c, s in replaced.items()}
 
     ts = org_timestamp()
-    with_diff = any(c.child("Diff") for c in commits)
-    chunks, report = [], []
+    with_diff = any(c.child("Diff") for c in form.commits())
+    chunks = []
     for s in shas:
         if s in live:
             c = live[s]
@@ -713,6 +773,7 @@ def cmd_remap(a):
             c = replaced_by_new[s]
             report.append(f"archived {short(c.prop('COMMIT'))} under "
                           f"{short(s)}  {c.title}")
+            report += revised_warning(form, c)
             chunks += fresh_subtree(s, with_diff)
             chunks += [f"** {ARCHIVE}\n", "\n"]
             chunks += archived_lines(form, c, 2, ts)
@@ -728,11 +789,8 @@ def cmd_remap(a):
         for c in orphans:
             report.append(f"archived {short(c.prop('COMMIT'))} at document "
                           f"level  {c.title}")
+            report += revised_warning(form, c)
             tail += archived_lines(form, c, 1, ts)
-
-    print("\n".join(report))
-    if a.dry_run:
-        return 0
 
     lines = list(form.lines)
 
@@ -758,8 +816,7 @@ def cmd_remap(a):
             continue
         else:
             out += spaced(lines[top.start:top.end])
-    write_in_place(path, "".join(out + tail), expected=form.text)
-    return 0
+    return "".join(out + tail)
 
 
 # ---------------------------------------------------------------- main

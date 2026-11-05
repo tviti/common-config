@@ -439,6 +439,14 @@ def test_remap(e):
         text = insert_after(text, "** Comments\n",
                             f"*** OPEN {title}\nBody of {title}.\n",
                             subtree_start(text, sha))
+    # Listed first under Four, so On four's number changes when it moves.
+    text = insert_after(text, "** Comments\n",
+                        "*** REJECTED Not four\nBody of Not four.\n",
+                        subtree_start(text, c4))
+    text = text.replace("Body of On four.\n", "Body of On four.\n"
+                        "**** Response tv\nA reply on four.\n")
+    text = insert_after(text, "** Revised message\n#+begin_example\n",
+                        "Four, better.\n", subtree_start(text, c4))
     text = text.replace("* TODO [#A] Three", "* REVIEWED [#A] Three")
     emacs_save(form, text)
     inode = form.stat().st_ino
@@ -466,8 +474,14 @@ def test_remap(e):
           and f"archived {c2[:7]} at document level" in r.stdout
           and f"archived {c4[:7]} under {new_four[:7]}" in r.stdout
           and f"rehashed {c3[:7]} -> {new_three[:7]}" in r.stdout
-          and f"rehashed {c5[:7]} -> {new_five[:7]}" in r.stdout,
+          and f"rehashed {c5[:7]} -> {new_five[:7]}" in r.stdout
+          and f"moved    {c4[:7]}/2 -> {new_four[:7]}/1  On four" in r.stdout
+          and f"moved    {c1[:7]}/1 -> {new_one[:7]}/1  On one" in r.stdout
+          and f"moved    {c4[:7]}/1" not in r.stdout,
           "remap -n reports each commit's outcome")
+    check(f"warning  {c4[:7]} has a Revised message" in r.stdout
+          and f"warning  {c1[:7]}" not in r.stdout,
+          "remap -n warns of a non-empty archived Revised message")
     check(form.read_text() == before, "remap -n writes nothing")
 
     lf = lock(form)
@@ -496,11 +510,19 @@ def test_remap(e):
 
     i = new.index(f":COMMIT: {new_four}\n")
     sub_ = new[i:new.index("* REVIEWED [#A] Three")]
-    check("** Archive\n" in sub_ and "*** TODO [#B] Four\n" in sub_
-          and "***** OPEN On four\n" in sub_ and "Body of On four.\n" in sub_
-          and f":COMMIT: {c4}\n" in sub_ and ":ARCHIVED: [" in sub_
-          and "Priority: middling" in sub_,
+    live_, archived_ = sub_.split("\n** Archive\n")
+    check("*** TODO [#B] Four\n" in archived_
+          and f":COMMIT: {c4}\n" in archived_ and ":ARCHIVED: [" in archived_
+          and "Priority: middling" in archived_,
           "a changed commit's old subtree is archived under the new heading")
+    check("** Comments\n\n*** OPEN On four\nBody of On four.\n"
+          "**** Response tv\nA reply on four.\n" in live_
+          and "On four" not in archived_,
+          "a live comment moves to the new heading's Comments, responses too")
+    check("***** REJECTED Not four\n" in archived_ and "Not four" not in live_,
+          "a REJECTED comment stays in the Archive")
+    check("Four, better." in archived_ and "Four, better." not in live_,
+          "a Revised message stays in the Archive")
     check("* TODO Four\n" in new, "the replacement heading has no cookie")
 
     i = new.index("\n* Archive\n")
@@ -509,10 +531,13 @@ def test_remap(e):
 
     r = e.run("git", "review-form", "status")
     check("stale" not in r.stdout, "remap clears stale")
-    check(re.search(rf"^\s+{c4[:7]}/1\s+OPEN\s+On four$", r.stdout, re.M)
+    check(re.search(rf"^\s+{new_four[:7]}/1\s+OPEN\s+On four", r.stdout, re.M),
+          "status lists a moved comment under the new commit")
+    check(re.search(rf"^\s+{c4[:7]}/1\s+REJECTED\s+Not four$", r.stdout, re.M)
           and re.search(rf"^\s+{c2[:7]}/1\s+OPEN\s+On two$", r.stdout, re.M),
           "status lists archived comments under their old addresses")
-    check("comments: 4 (4 OPEN)" in r.stdout, "status counts archived comments")
+    check("comments: 5 (4 OPEN, 1 REJECTED)" in r.stdout,
+          "status counts archived comments")
     check("commits: 1 REVIEWED, 3 TODO" in r.stdout,
           "archived commits are not counted as commits under review")
 
@@ -520,10 +545,18 @@ def test_remap(e):
     emacs_save(form, text)
     e.run("git", "review-form", "reply", f"{new_three[:7]}/1", "--author",
           "tv", "--state", "REJECTED", "--as-reviewer", "-m", "x")
-    r = e.run("git", "review-form", "reply", f"{c4[:7]}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{new_four[:7]}/1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "Done.")
-    check("On four" in r.stdout, "reply resolves an archived address")
-    check("****** Response claude" in form.read_text(),
+    check("On four" in r.stdout, "reply resolves a moved comment's new address")
+    live_ = form.read_text().split("\n** Archive\n")[0]
+    check("**** Response claude" in live_,
+          "a reply lands under the moved comment, outside the Archive")
+    e.run("git", "review-form", "reply", f"{new_one[:7]}/1", "--author",
+          "claude", "--state", "IMPLEMENTED", "-m", "Done.")
+    r = e.run("git", "review-form", "reply", f"{c2[:7]}/1", "--author", "tv",
+              "--state", "OPEN", "--as-reviewer", "-m", "Still.")
+    check("On two" in r.stdout, "reply resolves an archived address")
+    check("***** Response tv" in form.read_text().split("\n* Archive\n")[1],
           "a reply nests under the archived comment")
     r = e.run("git", "review-form", "status", "--gate", ok=False)
     check(r.returncode == 1, "--gate holds on an archived OPEN comment")
@@ -544,9 +577,31 @@ def test_remap(e):
     check(new.count("\n* Archive\n") == 1 and "** REVIEWED One\n" in new
           and "** TODO Two\n" in new,
           "a later remap appends to the existing Archive")
-    check(re.search(rf"^\s+{c1[:7]}/1\s+OPEN\s+On one$",
-                    e.run("git", "review-form", "status").stdout, re.M),
-          "a nested archived comment keeps its address")
+    r = e.run("git", "review-form", "status")
+    check(re.search(rf"^\s+{new_one[:7]}/1\s+IMPLEMENTED\s+On one",
+                    r.stdout, re.M),
+          "a comment on a commit with no successor stays archived")
+
+    # A form archived before comments moved is repaired with nothing stale.
+    four = e.git("log", "-1", "--format=%H", "--grep=^Four$")
+    text = form.read_text()
+    text = insert_after(text, "**** Comments\n",
+                        "***** OPEN Late\nBody of Late.\n",
+                        subtree_start(text, c4))
+    emacs_save(form, text)
+    r = e.run("git", "review-form", "remap", "-n")
+    check(f"moved    {c4[:7]}/1 -> {four[:7]}/2  Late" in r.stdout
+          and form.read_text() == text,
+          "remap -n plans a repair and writes nothing")
+    e.run("git", "review-form", "remap")
+    live_, archived_ = form.read_text().split(f":COMMIT: {four}\n")[1].split(
+        "\n** Archive\n", 1)
+    check("*** OPEN Late\n" in live_
+          and live_.index("On four") < live_.index("Late")
+          and "***** OPEN Late" not in archived_,
+          "remap lifts a live comment from an existing nested Archive")
+    r = e.run("git", "review-form", "remap")
+    check("nothing to remap" in r.stdout, "a repaired form needs no second pass")
 
 
 if __name__ == "__main__":

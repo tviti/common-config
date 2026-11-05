@@ -109,17 +109,28 @@ three places:
 - Its changed lines survive (same `-U0` patch-id, so a reword or a move
   counts): the subtree stays, with `:COMMIT:`, link and title updated.
 - Same subject, other changes: a new `TODO` heading, with the old subtree
-  moved verbatim under its `** Archive` subheading.
+  moved under its `** Archive` subheading. Every comment that is not
+  `REJECTED` moves on to the new heading's `** Comments`, because those
+  still await the reviewer.
 - Neither, or a subject several commits share: the old subtree moves under
   the `* Archive` heading at the end of the form.
 
-Comments, keywords, cookies and Revised message blocks stay in the archived
-subtree and are not carried to the new heading. A comment keeps its
-`<old short sha>/<n>` address, and `status` and `--gate` still count it.
-Links inside archived subtrees are left as they are; some may stop
-resolving. Leave a Revised message for the final fold; if an archived
-subtree holds a non-empty block when you fold, tell the user rather than
-applying it.
+A moved comment takes the new heading's address, `<new short sha>/<n>`,
+and `remap` prints the old and new address of each. Old addresses stop
+meaning what they did, so take addresses from `status` after a `remap`.
+A comment left in an archive keeps `<old short sha>/<n>`, numbered among
+the comments still there, and `status` and `--gate` still count it.
+
+Keywords, cookies, messages and Revised message blocks stay in the
+archived subtree and are not carried to the new heading. Links are left as
+they are, in moved comments too, so an `orgit-blob` link keeps its old hash
+and some may stop resolving. `remap` warns of a non-empty archived Revised
+message. Leave it for the final fold; if an archived subtree holds a
+non-empty block when you fold, tell the user rather than applying it.
+
+`remap` moves such comments out of every `** Archive` subheading on each
+run, even with no stale commits, so it also repairs a form archived before
+this rule.
 
 ## Applying the Revised messages
 
