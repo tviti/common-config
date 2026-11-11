@@ -11,8 +11,10 @@ the new hash; a commit with the same subject but other changes gets a fresh
 heading with the old subtree under its Archive subheading, minus the comments
 that are not REJECTED, which move to the fresh heading's Comments and take its
 `<short sha>/<n>` addresses; anything else goes under a document-level Archive
-heading, comments included. `status` and `reply` still reach archived comments
-at `<old short sha>/<n>`.
+heading, comments included. An old subtree with nothing left in it (not
+REVIEWED, no comments, empty Revised message) is dropped rather than archived,
+and every Archive holds its entries one level deep, oldest first. `status` and
+`reply` still reach archived comments at `<old short sha>/<n>`.
 
 Every edit is a line-range splice on the file's original text; nothing is
 re-serialized, so the reviewer's formatting survives untouched. Every write
@@ -696,16 +698,91 @@ def lift_comments(form):
     return splice(form.lines, edits), report
 
 
-def revised_warning(form, c):
-    """A report line if c's Revised message block is not empty."""
+def revised_body(form, c):
+    """The non-blank lines inside c's Revised message block."""
     box = c.child("Revised message")
-    body = [ln for ln in form.lines[box.start + 1:box.end] if ln.strip()
+    return [ln for ln in form.lines[box.start + 1:box.end] if ln.strip()
             and ln.strip() not in ("#+begin_example", "#+end_example")
             ] if box else []
-    if body:
-        return [f"warning  {short(c.prop('COMMIT'))} has a Revised message; "
-                "it stays archived"]
-    return []
+
+
+def worth_archiving(form, c):
+    """Whether c holds review work: REVIEWED, a comment, or a Revised message.
+
+    Run after lift_comments, so a comment still awaiting the reviewer has
+    already left a nested Archive and does not count there.
+    """
+    return bool(c.keyword == "REVIEWED" or form.comments(c)
+                or revised_body(form, c))
+
+
+def releveled(form, e, level, skip=None):
+    """e's subtree with its heading at level, minus the subtree skip."""
+    heads = {n.start: n.level for n in e.walk()}
+    out = []
+    for i in range(e.start, e.end):
+        if skip and skip.start <= i < skip.end:
+            continue
+        ln = form.lines[i]
+        if i in heads:
+            ln = "*" * (heads[i] - e.level + level) + ln[heads[i]:]
+        out.append(ln)
+    return spaced(out)
+
+
+def flat_entries(form, box, level):
+    """(entry, lines or None) for box's entries and their nested Archives.
+
+    Oldest first: an entry's own Archive holds its predecessors, so they
+    come before it. Each entry is moved to level with its Archive cut out;
+    lines is None for an entry with nothing worth archiving.
+    """
+    out = []
+    for e in box.children:
+        inner = e.child(ARCHIVE) if e.prop("COMMIT") else None
+        if inner:
+            out += flat_entries(form, inner, level)
+        keep = not e.prop("COMMIT") or worth_archiving(form, e)
+        out.append((e, releveled(form, e, level, inner) if keep else None))
+    return out
+
+
+def settle_archives(form, stale):
+    """Flatten every Archive to one level and drop entries with nothing in
+    them, removing an Archive left empty.
+
+    stale holds the shas this remap archived; they are reported as archived
+    or dropped, and older entries only when they move or go. Returns the
+    new text and a report.
+    """
+    edits, report = [], []
+    boxes = [c.child(ARCHIVE) for c in form.commits()] + [form.archive()]
+    for box in filter(None, boxes):
+        top = box.parent
+        where = (f"under {short(top.prop('COMMIT'))}" if top.prop("COMMIT")
+                 else "at document level")
+        level = box.level + 1
+        kept = []
+        for e, lines in flat_entries(form, box, level):
+            sha = e.prop("COMMIT")
+            if lines is not None:
+                kept += lines
+            if not sha:
+                continue
+            tag = f"{short(sha)} {where}"
+            if lines is None:
+                report.append(f"dropped  {tag}, nothing to archive  {e.title}")
+            elif sha in stale:
+                report.append(f"archived {tag}  {e.title}")
+                if revised_body(form, e):
+                    report.append(f"warning  {short(sha)} has a Revised "
+                                  "message; it stays archived")
+            elif e.level != level:
+                report.append(f"flattened {tag}  {e.title}")
+        new = spaced(form.lines[box.start:box.section_end]) + kept if kept else []
+        if new != form.lines[box.start:box.end]:
+            edits.append((box.start, box.end - box.start, new))
+    return splice(form.lines, edits), report
 
 
 def fresh_subtree(sha, with_diff):
@@ -734,6 +811,9 @@ def cmd_remap(a):
             else form.text)
     text, moved = lift_comments(Form(path, text))
     report += moved
+    text, settled = settle_archives(Form(path, text),
+                                    {c.prop("COMMIT") for c in stale})
+    report += settled
     if not report:
         print("no stale commits; nothing to remap")
         return 0
@@ -771,9 +851,6 @@ def remapped(form, notes, base, shas, live, stale, report):
             chunks += rehashed(form, c, s, subjects[s])
         elif s in replaced_by_new:
             c = replaced_by_new[s]
-            report.append(f"archived {short(c.prop('COMMIT'))} under "
-                          f"{short(s)}  {c.title}")
-            report += revised_warning(form, c)
             chunks += fresh_subtree(s, with_diff)
             chunks += [f"** {ARCHIVE}\n", "\n"]
             chunks += archived_lines(form, c, 2, ts)
@@ -787,9 +864,6 @@ def remapped(form, notes, base, shas, live, stale, report):
         tail = (spaced(form.lines[box.start:box.end]) if box
                 else [f"* {ARCHIVE}\n", "\n"])
         for c in orphans:
-            report.append(f"archived {short(c.prop('COMMIT'))} at document "
-                          f"level  {c.title}")
-            report += revised_warning(form, c)
             tail += archived_lines(form, c, 1, ts)
 
     lines = list(form.lines)

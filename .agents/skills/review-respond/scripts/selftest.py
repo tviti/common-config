@@ -470,7 +470,8 @@ def test_remap(e):
 
     before = form.read_text()
     r = e.run("git", "review-form", "remap", "-n")
-    check(f"archived {c1[:7]} under {new_one[:7]}" in r.stdout
+    check(f"dropped  {c1[:7]} under {new_one[:7]}, nothing to archive"
+          in r.stdout
           and f"archived {c2[:7]} at document level" in r.stdout
           and f"archived {c4[:7]} under {new_four[:7]}" in r.stdout
           and f"rehashed {c3[:7]} -> {new_three[:7]}" in r.stdout
@@ -524,6 +525,10 @@ def test_remap(e):
     check("Four, better." in archived_ and "Four, better." not in live_,
           "a Revised message stays in the Archive")
     check("* TODO Four\n" in new, "the replacement heading has no cookie")
+    i = new.index(f":COMMIT: {new_one}\n")
+    check("** Archive" not in new[i:new.index("\n* Archive\n")]
+          and c1 not in new,
+          "a replaced commit with nothing reviewed is dropped, not archived")
 
     i = new.index("\n* Archive\n")
     check("** TODO Two\n" in new[i:] and "**** OPEN On two\n" in new[i:],
@@ -602,6 +607,54 @@ def test_remap(e):
           "remap lifts a live comment from an existing nested Archive")
     r = e.run("git", "review-form", "remap")
     check("nothing to remap" in r.stdout, "a repaired form needs no second pass")
+
+    # Rewriting Four again keeps its Archive one level deep, oldest first.
+    def change_four(value):
+        rebase(e, "/ Four$/s/^pick/edit/")
+        data = (repo / "data").read_text()
+        (repo / "data").write_text(re.sub(r"(?m)^forty!*$", value, data))
+        e.git("commit", "-q", "-a", "--amend", "--no-edit")
+        e.git("rebase", "--continue")
+        return e.git("log", "-1", "--format=%H", "--grep=^Four$")
+
+    def archive_of(text, sha):
+        i = text.index(f":COMMIT: {sha}\n")
+        a = text.index("\n** Archive\n", i) + len("\n** Archive\n")
+        return text[a:text.index("\n* ", a) + 1]
+
+    four2 = change_four("forty!!")
+    r = e.run("git", "review-form", "remap")
+    check(f"archived {four[:7]} under {four2[:7]}" in r.stdout,
+          "a REVIEWED commit with comments is archived")
+    arch = archive_of(form.read_text(), four2)
+    heads = re.findall(r"^(\*+ .*Four)$", arch, re.M)
+    check(heads == ["*** TODO [#B] Four", "*** REVIEWED Four"]
+          and "**** Archive" not in arch,
+          "a second archive of one heading sits beside the first, oldest first")
+
+    flat = form.read_text()
+    four3 = change_four("forty!!!")
+    r = e.run("git", "review-form", "remap")
+    check(f"dropped  {four2[:7]} under {four3[:7]}, nothing to archive"
+          in r.stdout, "a rewrite with nothing new under the heading adds "
+          "no archive entry")
+    flat = form.read_text()
+    check(archive_of(flat, four3) == arch,
+          "the Archive carries over unchanged when nothing new is archived")
+
+    # A form archived under the nesting rule is flattened with nothing stale.
+    a = flat.index(arch)
+    j = arch.index("*** REVIEWED Four")
+    older = re.sub(r"(?m)^(\*+ )", r"**\1", arch[:j])
+    legacy = (flat[:a] + arch[j:].rstrip("\n") + "\n\n**** Archive\n\n"
+              + older + flat[a + len(arch):])
+    emacs_save(form, legacy)
+    r = e.run("git", "review-form", "remap")
+    check(f"flattened {c4[:7]} under {four3[:7]}" in r.stdout
+          and form.read_text() == flat,
+          "remap flattens a nested Archive left by an earlier remap")
+    r = e.run("git", "review-form", "remap")
+    check("nothing to remap" in r.stdout, "a flattened form needs no second pass")
 
 
 if __name__ == "__main__":

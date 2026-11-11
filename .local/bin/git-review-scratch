@@ -142,9 +142,10 @@ emit() {
 # \`git review-form remap\`. A commit whose changed lines survive keeps
 # its subtree under the new hash. A commit with the same subject but
 # other changes gets a new heading, with the old subtree under its
-# Archive subheading. Anything else moves under an Archive heading at
-# the end of this file. Archived comments stay in \`git review-form
-# status\` under their old addresses.
+# Archive subheading, oldest first. Anything else moves under an
+# Archive heading at the end of this file. An old subtree with nothing
+# reviewed in it is dropped. Archived comments stay in \`git
+# review-form status\` under their old addresses.
 #
 # orgit-blob links stay pinned to the reviewed commit. After a rewrite
 # that commit stays reachable through the reflog for about 30 days,

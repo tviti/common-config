@@ -128,9 +128,16 @@ and some may stop resolving. `remap` warns of a non-empty archived Revised
 message. Leave it for the final fold; if an archived subtree holds a
 non-empty block when you fold, tell the user rather than applying it.
 
-`remap` moves such comments out of every `** Archive` subheading on each
-run, even with no stale commits, so it also repairs a form archived before
-this rule.
+An old subtree is archived only if it holds review work: a `REVIEWED`
+keyword, a comment still in it after the move above, or a non-empty
+Revised message. One without any is dropped, and `remap` prints `dropped`
+for it. Every Archive holds its entries one level deep, oldest first, so
+a heading rewritten several times keeps a flat list of its archived
+predecessors rather than an Archive nested in each one.
+
+`remap` moves such comments out of every `** Archive` subheading, drops
+empty entries and flattens nested Archives on each run, even with no
+stale commits, so it also repairs a form archived before these rules.
 
 ## Applying the Revised messages
 
