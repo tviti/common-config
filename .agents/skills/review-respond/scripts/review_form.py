@@ -5,7 +5,12 @@ Installed on PATH as `git-review-form`, so it runs as `git review-form`.
 `reply` answers a reviewer's comment; `priority` sets a commit heading's
 org priority cookie ([#A] most attention to [#C] least) and the
 "Priority: <reason>" paragraph under its orgit-rev link, filled to the
-form's fill-column. `remap` brings the form back in line with the branch
+form's fill-column. `revise` writes a commit's complete new message into its
+Revised message block verbatim, org-escaped, and records its author and a
+digest of the block in the heading's property drawer. A block that still
+matches the digest is the responder's and needs --replace to overwrite; any
+other non-empty block was written or edited by hand and needs
+--replace-edited. `remap` brings the form back in line with the branch
 after a rewrite: a commit whose changed lines survive keeps its subtree under
 the new hash; a commit with the same subject but other changes gets a fresh
 heading with the old subtree under its Archive subheading, minus the comments
@@ -24,6 +29,7 @@ the file in place so the inode Emacs' auto-revert watches stays the same.
 """
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -437,6 +443,9 @@ def cmd_status(a):
         flags = []
         if sha not in in_range:
             flags.append("stale")
+        rev = revision_state(form, c)
+        if rev:
+            flags.append(f"revised: {'by hand' if rev == 'hand' else rev}")
         suffix = f"  [{', '.join(flags)}]" if flags else ""
         pri = c.priority or "unset"
         priority_counts[pri] = priority_counts.get(pri, 0) + 1
@@ -572,6 +581,95 @@ def cmd_priority(a):
     return 0
 
 
+ORG_ESCAPE_RE = re.compile(r"^(\*|,|#\+)")
+
+
+def example_block(form, box):
+    """(begin, end) indices of box's #+begin_example/#+end_example lines,
+    or None unless box holds exactly one such pair."""
+    marks = [i for i in range(box.start + 1, box.section_end)
+             if form.lines[i].strip().lower() in ("#+begin_example",
+                                                  "#+end_example")]
+    if (len(marks) != 2
+            or form.lines[marks[0]].strip().lower() != "#+begin_example"):
+        return None
+    return tuple(marks)
+
+
+def block_digest(lines):
+    """Digest of a block's lines; trailing whitespace and line endings
+    do not count, so a whitespace cleanup on save is not an edit."""
+    text = "".join(ln.rstrip() + "\n" for ln in lines)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def revision_state(form, c):
+    """How c's Revised message stands: None when empty, the author's name
+    when it is exactly what `revise` last wrote, or "hand" otherwise."""
+    if not revised_body(form, c):
+        return None
+    box = c.child("Revised message")
+    marks = example_block(form, box)
+    if marks and box.prop("DIGEST") == block_digest(
+            form.lines[marks[0] + 1:marks[1]]):
+        return box.prop("AUTHOR") or "revise"
+    return "hand"
+
+
+def cmd_revise(a):
+    path = default_form(a.form)
+    body = read_body(a)
+    if not body:
+        raise Refused("empty message")
+    if not body[0].strip():
+        raise Refused("the message starts with a blank line; the first line "
+                      "is the subject")
+
+    check_unlocked(path)
+    form = Form(path)
+    c = form.find_commit(a.sha)
+    sha = short(c.prop("COMMIT"))
+    box = c.child("Revised message")
+    if box is None:
+        raise Refused(f"{sha} has no Revised message heading")
+    marks = example_block(form, box)
+    if marks is None:
+        raise Refused(f"{sha}'s Revised message is not one "
+                      "#+begin_example/#+end_example block")
+    begin, end = marks
+    state = revision_state(form, c)
+    if state == "hand" and not a.replace_edited:
+        raise Refused(
+            f"{sha}'s Revised message was written or changed by hand since "
+            "`revise` last wrote it; it is the reviewer's. Pass "
+            "--replace-edited only when told to change this message")
+    if state and state != "hand" and not (a.replace or a.replace_edited):
+        raise Refused(f"{sha}'s Revised message holds the message {state} "
+                      "wrote; pass --replace to overwrite it")
+
+    nl = line_end(form.lines[begin])
+    new = [ORG_ESCAPE_RE.sub(r",\1", ln) + nl for ln in body]
+    props = {"AUTHOR": a.author, "DIGEST": block_digest(new)}
+    edits = []
+    if box.props_end:
+        for name, value in props.items():
+            if name in box.props:
+                i = box.props[name][1]
+                edits.append((i, 1, [f":{name}: {value}{nl}"]))
+            else:
+                edits.append((box.props_end - 1, 0, [f":{name}: {value}{nl}"]))
+    else:
+        edits.append((box.planning_end, 0, [f":PROPERTIES:{nl}"] +
+                      [f":{k}: {v}{nl}" for k, v in props.items()] +
+                      [f":END:{nl}"]))
+    edits.append((begin + 1, end - begin - 1, new))
+    write_in_place(path, splice(form.lines, edits), expected=form.text)
+    verb = {None: "wrote", "hand": "replaced hand-edited"}.get(state,
+                                                               "replaced")
+    print(f"{sha}: {verb} Revised message ({len(body)} lines)  {c.title}")
+    return 0
+
+
 def is_ancestor(rev, of):
     return subprocess.run(["git", "merge-base", "--is-ancestor", rev, of],
                           stdout=subprocess.DEVNULL,
@@ -699,11 +797,20 @@ def lift_comments(form):
 
 
 def revised_body(form, c):
-    """The non-blank lines inside c's Revised message block."""
+    """The non-blank lines inside c's Revised message block.
+
+    Without a well-formed block, every non-blank line under the heading
+    past its property drawer, so a mangled block still counts as written.
+    """
     box = c.child("Revised message")
-    return [ln for ln in form.lines[box.start + 1:box.end] if ln.strip()
-            and ln.strip() not in ("#+begin_example", "#+end_example")
-            ] if box else []
+    if box is None:
+        return []
+    marks = example_block(form, box)
+    lines = (form.lines[marks[0] + 1:marks[1]] if marks
+             else form.lines[box.props_end or box.planning_end:box.end])
+    return [ln for ln in lines if ln.strip()
+            and ln.strip().lower() not in ("#+begin_example",
+                                           "#+end_example")]
 
 
 def worth_archiving(form, c):
@@ -933,6 +1040,22 @@ def main(argv=None):
     g.add_argument("-F", dest="file", help="file with the reason, - for stdin")
     s.add_argument("form", nargs="?")
     s.set_defaults(fn=cmd_priority)
+
+    s = sub.add_parser("revise",
+                       help="write a commit's Revised message block")
+    s.add_argument("sha", help="the commit, as status prints it")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("-m", dest="message", help="the complete new message")
+    g.add_argument("-F", dest="file",
+                   help="file with the complete new message, - for stdin")
+    s.add_argument("--author", required=True)
+    s.add_argument("--replace", action="store_true",
+                   help="overwrite a message revise wrote and nobody "
+                        "has edited since")
+    s.add_argument("--replace-edited", action="store_true",
+                   help="overwrite a message written or edited by hand")
+    s.add_argument("form", nargs="?")
+    s.set_defaults(fn=cmd_revise)
 
     s = sub.add_parser("remap",
                        help="bring the form in line with a rewritten branch")

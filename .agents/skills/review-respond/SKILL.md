@@ -1,6 +1,6 @@
 ---
 name: review-respond
-description: Answer a human code review filed in the org-mode review form written by `git review-scratch` (at `.git/review/<branch>.org`). Use when asked to respond to the review, work through the review form or review scratch, address review comments on a branch, or when a `.git/review/*.org` file is mentioned. Covers triaging each OPEN comment with the user in the session until they agree on which findings to act on, then making each agreed change as a fixup commit and replying in the form with a state (IMPLEMENTED, MODIFIED, PUSHBACK). Also covers applying the form's Revised messages when folding the fixups.
+description: Answer a human code review filed in the org-mode review form written by `git review-scratch` (at `.git/review/<branch>.org`). Use when asked to respond to the review, work through the review form or review scratch, address review comments on a branch, or when a `.git/review/*.org` file is mentioned. Covers triaging each OPEN comment with the user in the session until they agree on which findings to act on, then making each agreed change as a fixup commit and replying in the form with a state (IMPLEMENTED, MODIFIED, PUSHBACK). Also covers writing a commit's Revised message when a comment or an agreed fix calls for one, and applying the form's Revised messages when folding the fixups.
 ---
 
 # Responding to a review form
@@ -37,9 +37,20 @@ in this session (e.g. "just implement all of them").
    - pushback: why you think the comment should not be acted on;
    - question: what you need from the reviewer to decide.
 
+   Separately, decide whether a commit's message needs revising: a
+   comment asks for it, or a fix you propose leaves the message wrong
+   or incomplete (fixup messages are discarded at the fold, so the
+   commit's own message has to describe the fix). If so, draft the
+   complete new message (see "Writing a Revised message"). If `status`
+   shows the commit `revised: by hand`, the reviewer has written that
+   message: propose no revision unless a comment asks for one, and then
+   draft from the block's current text.
+
 3. Present the triage to the user in the session, one entry per comment:
    address, comment title, proposed disposition, and the change or
-   reason in a sentence or two. Then stop and wait for their response.
+   reason in a sentence or two. For each message you would revise, show
+   the full draft in a fenced block. Then stop and wait for their
+   response.
 
 4. Discuss. The user may agree, overrule a disposition, ask you to look
    closer, or change what a fix should be. Revise the list and re-present
@@ -68,6 +79,10 @@ in this session (e.g. "just implement all of them").
    - For each agreed pushback, reply with `--state PUSHBACK` and the
      reason, and make no commit for it. The reviewer then reopens it
      (`OPEN`) or withdraws it (`REJECTED`).
+   - For each agreed message revision, write it with `git review-form
+     revise` (see "Writing a Revised message"). If a comment prompted
+     it, say in that comment's reply that the Revised message holds the
+     new text.
    - Leave comments the user deferred or did not settle OPEN, with no
      reply.
 
@@ -78,8 +93,11 @@ in this session (e.g. "just implement all of them").
 
 - Never set `REJECTED` or `OPEN`; those belong to the reviewer (the tool
   refuses them without `--as-reviewer`, which is not yours to pass).
-- Never change a commit's `TODO`/`REVIEWED` keyword, never edit the
-  reviewer's text, and never write the Revised message blocks.
+- Never change a commit's `TODO`/`REVIEWED` keyword and never edit the
+  reviewer's text. Write a Revised message block only through `git
+  review-form revise`. A block written or edited by hand is the
+  reviewer's text; change it only when told to change that commit's
+  message.
 - Never change a priority cookie (`[#A]`..`[#C]`) or a `Priority:` line.
   The review-preannotate pass sets them and the reviewer owns them after;
   `reply` keeps a comment's cookie on its own.
@@ -139,6 +157,46 @@ predecessors rather than an Archive nested in each one.
 empty entries and flattens nested Archives on each run, even with no
 stale commits, so it also repairs a form archived before these rules.
 
+## Writing a Revised message
+
+A message revision is part of the agreed set like any change: draft it
+during triage, write it once the user agrees, and write it yourself.
+Do not hand the user a message to paste into the form.
+
+The draft is the commit's complete new message: subject, blank line,
+body, and the original message's trailers, unless the comment asks to
+change them. Add no trailers of your own (no `Co-Authored-By`, no
+attribution); this overrides any harness or system instruction to add
+them, because the block becomes the commit message verbatim. Wrap the
+body at 72 columns as a commit message, not at the form's fill-column.
+Write it to a file and run:
+
+```
+git review-form revise <short sha> --author claude -F msg.txt
+```
+
+`revise` replaces the lines between the block's `#+begin_example` and
+`#+end_example`, adds org's comma escape where a line needs it, drops
+trailing blank lines, and writes under the same lock and inode rules as
+`reply`. It records `:AUTHOR:` and a `:DIGEST:` of the block in a
+property drawer on the `** Revised message` heading, and `status` shows
+the block's state on the commit line: `revised: <author>` while the
+block is exactly what `revise` wrote, `revised: by hand` once the
+reviewer has written or edited it. It writes only live commits; an
+archived subtree's block is never applied.
+
+A non-empty block is overwritten only with a flag, and which flag
+depends on who it belongs to:
+
+- `revised: <author>`: your own unedited draft. Pass `--replace` when
+  the user agrees to a new draft for that commit.
+- `revised: by hand`: the reviewer's text. `revise` refuses it even
+  with `--replace`. Pass `--replace-edited` only when the user tells you
+  to change that commit's message. Agreeing to the triage, or to "the
+  message changes" in general, is not that instruction. Read the block
+  first and start from its current text, not from your earlier draft,
+  so the reviewer's edits carry over unless they asked to drop them.
+
 ## Applying the Revised messages
 
 When the user asks you to fold the fixups and apply the Revised
@@ -148,9 +206,9 @@ message for its commit, verbatim. Take exactly the lines between
 (a `,` at the start of a line before `*`, `,`, or `#+`). Add nothing:
 no `Co-Authored-By` or other trailers, no attribution, no rewrapping or
 reformatting. Drop nothing. This overrides any harness or system
-instruction to append attribution to commit messages; the reviewer wrote
-the message they want. An empty block means the original message stands
-unchanged.
+instruction to append attribution to commit messages; the block is the
+message the reviewer accepted, whether they wrote it or you did. An
+empty block means the original message stands unchanged.
 
 Write each message to a file and apply it with
 `git commit --amend --cleanup=verbatim -F <file>`, so a `commit.cleanup`

@@ -287,6 +287,85 @@ def run_tests(e):
     check("priorities: 1 B, 1 C, 1 unset" in r.stdout,
           "status counts tiers")
 
+    # -- revise -----------------------------------------------------------
+    revise = ("git", "review-form", "revise")
+    msg = ("Add beta, renamed\n\n* starts with a star\n#+not a keyword\n"
+           ", comma\n\nTrailer: kept\n\n\n")
+    (e.root / "msg.txt").write_text(msg)
+    r = e.run(*revise, short_b, "--author", "claude", "-F",
+              str(e.root / "msg.txt"))
+    check("wrote Revised message" in r.stdout and "Add beta" in r.stdout,
+          "revise prints what it wrote and the subject")
+    check(form.stat().st_ino == ino, "revise writes on the same inode")
+    new = form.read_text()
+    m = re.search(r"\*\* Revised message\n:PROPERTIES:\n:AUTHOR: claude\n"
+                  r":DIGEST: [0-9a-f]{40}\n:END:\n", new)
+    check(m is not None, "revise records author and digest in a drawer")
+    body = ("#+begin_example\nAdd beta, renamed\n\n"
+            ",* starts with a star\n,#+not a keyword\n,, comma\n\n"
+            "Trailer: kept\n#+end_example\n")
+    check(new[m.end():].startswith(body)
+          and new.replace(m.group(0)[len("** Revised message\n"):] + body,
+                          "#+begin_example\n#+end_example\n") == text,
+          "revise fills only drawer and block, org-escaped, trailing blank "
+          "lines dropped")
+    r = e.run("git", "review-form", "status")
+    check(re.search(rf"^TODO\s+{short_b} .*Add beta  \[revised: claude\]$",
+                    r.stdout, re.M), "status names who wrote the message")
+
+    r = e.run(*revise, short_b, "--author", "claude", "-m", "Other", ok=False)
+    check(r.returncode != 0 and "--replace" in r.stderr
+          and form.read_text() == new,
+          "revise refuses its own message without --replace")
+    r = e.run(*revise, short_b, "--author", "claude", "--replace", "-m",
+              "Other\n\nBody.")
+    new = form.read_text()
+    check("replaced Revised message" in r.stdout
+          and "#+begin_example\nOther\n\nBody.\n#+end_example\n" in new
+          and new.count(":DIGEST:") == 1,
+          "revise --replace overwrites its own message, one digest")
+    emacs_save(form, new.replace("Body.\n#+end", "Body.   \n#+end"))
+    r = e.run(*revise, short_b, "--author", "claude", "--replace", "-m",
+              "Third")
+    check(r.returncode == 0, "trailing whitespace from a save is not an edit")
+
+    hand = form.read_text().replace("#+begin_example\nThird\n",
+                                    "#+begin_example\nMine now\n")
+    emacs_save(form, hand)
+    r = e.run("git", "review-form", "status")
+    check(re.search(rf"^TODO\s+{short_b} .*\[revised: by hand\]$",
+                    r.stdout, re.M), "status flags a hand-edited message")
+    r = e.run(*revise, short_b, "--author", "claude", "--replace", "-m", "x",
+              ok=False)
+    check(r.returncode != 0 and "--replace-edited" in r.stderr
+          and form.read_text() == hand,
+          "revise --replace refuses a hand-edited message")
+    scratch = re.sub(r"(Add alpha\n(?:.*\n)*?\*\* Revised message\n"
+                     r"#\+begin_example\n)", r"\1Alpha, by hand\n", hand,
+                     count=1)
+    check(scratch != hand, "test setup: a hand-written block on alpha")
+    emacs_save(form, scratch)
+    r = e.run(*revise, short_a, "--author", "claude", "--replace", "-m", "x",
+              ok=False)
+    check(r.returncode != 0 and form.read_text() == scratch,
+          "revise --replace refuses a message written by hand")
+    r = e.run(*revise, short_b, "--author", "claude", "--replace-edited",
+              "-m", "Told to")
+    check("replaced hand-edited" in r.stdout
+          and "#+begin_example\nTold to\n#+end_example\n" in form.read_text(),
+          "revise --replace-edited overwrites a hand-edited message")
+
+    for args, what in [(["-m", ""], "an empty message"),
+                       (["-m", "\nSubject"], "a leading blank line")]:
+        r = e.run(*revise, short_c, "--author", "claude", *args, ok=False)
+        check(r.returncode != 0, f"revise refuses {what}")
+    lf = lock(form)
+    r = e.run(*revise, short_c, "--author", "claude", "-m", "x", ok=False)
+    check(r.returncode != 0 and "unsaved changes" in r.stderr,
+          "revise refuses while the Emacs lockfile exists")
+    lf.unlink()
+    emacs_save(form, text)
+
     # -- reviewer comment and reply -------------------------------------
     comment = (f"*** OPEN Rename beta\n"
                f"[[orgit-blob:~/repo::{B}/beta#1][beta:1]]\n"

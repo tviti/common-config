@@ -103,7 +103,11 @@ emit() {
 # orgit-rev link under the heading), then:
 #
 #   - Rewrite the message under Revised message. An empty block means
-#     the original stands.
+#     the original stands. The responder may fill an empty block when a
+#     comment or an agreed fix calls for it; edit or empty it freely.
+#     A digest in the heading's drawer marks the responder's text, so
+#     once you edit a block the responder leaves it alone unless you
+#     tell it to change that message.
 #   - File each finding under Comments as its own entry, linked to the
 #     code it is about at the reviewed commit:
 #
