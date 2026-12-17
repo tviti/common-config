@@ -15,11 +15,11 @@ after a rewrite: a commit whose changed lines survive keeps its subtree under
 the new hash; a commit with the same subject but other changes gets a fresh
 heading with the old subtree under its Archive subheading, minus the comments
 that are not REJECTED, which move to the fresh heading's Comments and take its
-`<short sha>/<n>` addresses; anything else goes under a document-level Archive
+`<short sha>:<n>` addresses; anything else goes under a document-level Archive
 heading, comments included. An old subtree with nothing left in it (not
 REVIEWED, no comments, empty Revised message) is dropped rather than archived,
 and every Archive holds its entries one level deep, oldest first. `status` and
-`reply` still reach archived comments at `<old short sha>/<n>`.
+`reply` still reach archived comments at `<old short sha>:<n>`.
 
 Every edit is a line-range splice on the file's original text; nothing is
 re-serialized, so the reviewer's formatting survives untouched. Every write
@@ -340,10 +340,14 @@ class Form:
         return hits[0]
 
     def resolve(self, addr):
-        """Map `<short sha>/<n>` or `notes/<n>` to (commit, comment)."""
-        m = re.fullmatch(r"([0-9a-fA-F]{4,40}|notes)/(\d+)", addr)
+        """Map `<short sha>:<n>` or `notes:<n>` to (commit, comment).
+
+        The colon keeps an address from reading as a slash command when it
+        is quoted in a Claude Code prompt; the older `/` is still accepted.
+        """
+        m = re.fullmatch(r"([0-9a-fA-F]{4,40}|notes)[:/](\d+)", addr)
         if not m:
-            raise Refused(f"bad address {addr!r}; want <short sha>/<n>")
+            raise Refused(f"bad address {addr!r}; want <short sha>:<n>")
         key, n = m.group(1).lower(), int(m.group(2))
         if key == "notes":
             commit, comments = self.branch_notes(), self.note_comments()
@@ -423,7 +427,7 @@ def cmd_status(a):
             who = form.last_response_author(c)
             tail = f"  (last response: {who})" if who else ""
             cookie = f"[#{c.priority}] " if c.priority else ""
-            print(f"    {prefix}/{n:<3} {kw:<11} {cookie}{c.title}{tail}")
+            print(f"    {prefix}:{n:<3} {kw:<11} {cookie}{c.title}{tail}")
 
     def show_archived(commits):
         for c in commits:
@@ -789,8 +793,8 @@ def lift_comments(form):
                 if box is None:
                     raise Refused(f"{to} has no Comments heading")
                 n += 1
-                report.append(f"moved    {short(old.prop('COMMIT'))}/{k} -> "
-                              f"{to}/{n}  {c.title}")
+                report.append(f"moved    {short(old.prop('COMMIT'))}:{k} -> "
+                              f"{to}:{n}  {c.title}")
                 edits.append((box.end, 0, promoted(form, c, box.level + 1)))
                 edits.append((c.start, c.end - c.start, []))
     return splice(form.lines, edits), report
@@ -1019,7 +1023,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("reply", help="answer a comment and set its state")
-    s.add_argument("addr", help="<short sha>/<n> or notes/<n>, as status prints")
+    s.add_argument("addr", help="<short sha>:<n> or notes:<n>, as status prints")
     s.add_argument("--author", required=True)
     s.add_argument("--state", required=True)
     g = s.add_mutually_exclusive_group(required=True)

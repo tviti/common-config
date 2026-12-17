@@ -24,7 +24,7 @@ in this session (e.g. "just implement all of them").
 1. Run `git review-form status`. It lists each commit (keyword, short sha,
    priority cookie or `-`, subject, `stale` if the sha is no longer on the
    branch) and each comment
-   with its address (`<short sha>/<n>`, or `notes/<n>` for comments under
+   with its address (`<short sha>:<n>`, or `notes:<n>` for comments under
    Branch notes), state, and the author of its last response. Work the
    OPEN comments oldest commit first (the bottom of the list first).
 
@@ -133,10 +133,10 @@ three places:
 - Neither, or a subject several commits share: the old subtree moves under
   the `* Archive` heading at the end of the form.
 
-A moved comment takes the new heading's address, `<new short sha>/<n>`,
+A moved comment takes the new heading's address, `<new short sha>:<n>`,
 and `remap` prints the old and new address of each. Old addresses stop
 meaning what they did, so take addresses from `status` after a `remap`.
-A comment left in an archive keeps `<old short sha>/<n>`, numbered among
+A comment left in an archive keeps `<old short sha>:<n>`, numbered among
 the comments still there, and `status` and `--gate` still count it.
 
 Keywords, cookies, messages and Revised message blocks stay in the

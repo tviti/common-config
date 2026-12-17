@@ -374,11 +374,11 @@ def run_tests(e):
                         subtree_start(text, B))
     emacs_save(form, text)
     r = e.run("git", "review-form", "status")
-    check(re.search(rf"^\s+{short_b}/1\s+OPEN\s+Rename beta$", r.stdout, re.M)
+    check(re.search(rf"^\s+{short_b}:1\s+OPEN\s+Rename beta$", r.stdout, re.M)
           and "comments: 1 (1 OPEN)" in r.stdout, "status shows the comment")
 
     ino = form.stat().st_ino
-    r = e.run("git", "review-form", "reply", f"{short_b}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_b}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m",
               "Renamed to beta_mirror.\nSecond line.", str(form))
     check("Rename beta" in r.stdout, "reply prints the resolved title")
@@ -400,6 +400,7 @@ def run_tests(e):
           "the rest of the file is byte-identical")
 
     text = new
+    # The pre-colon `<sha>/<n>` spelling still resolves.
     e.run("git", "review-form", "reply", f"{short_b}/1", "--author", "claude",
           "--state", "PUSHBACK", "-m", "On reflection, no.")
     new = form.read_text()
@@ -415,18 +416,18 @@ def run_tests(e):
     check("(last response: claude)" in r.stdout, "status names the responder")
 
     text = new
-    r = e.run("git", "review-form", "reply", f"{short_b}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_b}:1", "--author",
               "claude", "--state", "REJECTED", "-m", "x", ok=False)
     check(r.returncode != 0 and form.read_text() == text,
           "REJECTED is refused without --as-reviewer")
-    r = e.run("git", "review-form", "reply", f"{short_b}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_b}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "* list", ok=False)
     check(r.returncode != 0 and form.read_text() == text,
           "a reply line that would read as a heading is refused")
 
     lf = lock(form)
     before = form.read_bytes()
-    r = e.run("git", "review-form", "reply", f"{short_b}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_b}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "x", ok=False)
     check(r.returncode != 0 and "unsaved changes" in r.stderr,
           "reply refuses while the Emacs lockfile exists")
@@ -441,9 +442,9 @@ def run_tests(e):
                         subtree_start(text, A))
     emacs_save(form, text)
     r = e.run("git", "review-form", "status")
-    check(re.search(rf"^\s+{short_a}/1\s+OPEN\s+\[#A\] Check alpha$",
+    check(re.search(rf"^\s+{short_a}:1\s+OPEN\s+\[#A\] Check alpha$",
                     r.stdout, re.M), "status shows a comment's cookie")
-    r = e.run("git", "review-form", "reply", f"{short_a}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_a}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "Fixed.")
     check("*** IMPLEMENTED [#A] Check alpha\n" in form.read_text(),
           "reply keeps a comment's cookie")
@@ -452,7 +453,7 @@ def run_tests(e):
     (repo / "sub").mkdir()
     r = e.run("git", "review-form", "status", cwd=repo / "sub")
     check("commits: 3 TODO" in r.stdout
-          and re.search(rf"^\s+{short_b}/1\s+PUSHBACK\s+Rename beta",
+          and re.search(rf"^\s+{short_b}:1\s+PUSHBACK\s+Rename beta",
                         r.stdout, re.M), "status works from a subdirectory")
 
     # -- fixup commit -----------------------------------------------------
@@ -460,7 +461,7 @@ def run_tests(e):
     e.git("commit", "-q", "-a", f"--fixup={B}")
     r = e.run("git", "review-form", "status")
     check("stale" not in r.stdout, "a fixup commit leaves no commit stale")
-    r = e.run("git", "review-form", "reply", f"{short_b}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{short_b}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "Done in a fixup.")
     check("Rename beta" in r.stdout, "reply still resolves after the fixup")
 
@@ -474,7 +475,7 @@ def run_tests(e):
     # -- gate -------------------------------------------------------------
     text = form.read_text()
     emacs_save(form, re.sub(r"^\* TODO ", "* REVIEWED ", text, flags=re.M))
-    e.run("git", "review-form", "reply", f"{short_b}/1", "--author", "tv",
+    e.run("git", "review-form", "reply", f"{short_b}:1", "--author", "tv",
           "--state", "REJECTED", "--as-reviewer", "-m", "Fine as is.")
     r = e.run("git", "review-form", "status", "--gate", ok=False)
     check(r.returncode == 0, "status --gate exits 0 once everything settles")
@@ -555,9 +556,9 @@ def test_remap(e):
           and f"archived {c4[:7]} under {new_four[:7]}" in r.stdout
           and f"rehashed {c3[:7]} -> {new_three[:7]}" in r.stdout
           and f"rehashed {c5[:7]} -> {new_five[:7]}" in r.stdout
-          and f"moved    {c4[:7]}/2 -> {new_four[:7]}/1  On four" in r.stdout
-          and f"moved    {c1[:7]}/1 -> {new_one[:7]}/1  On one" in r.stdout
-          and f"moved    {c4[:7]}/1" not in r.stdout,
+          and f"moved    {c4[:7]}:2 -> {new_four[:7]}:1  On four" in r.stdout
+          and f"moved    {c1[:7]}:1 -> {new_one[:7]}:1  On one" in r.stdout
+          and f"moved    {c4[:7]}:1" not in r.stdout,
           "remap -n reports each commit's outcome")
     check(f"warning  {c4[:7]} has a Revised message" in r.stdout
           and f"warning  {c1[:7]}" not in r.stdout,
@@ -615,10 +616,10 @@ def test_remap(e):
 
     r = e.run("git", "review-form", "status")
     check("stale" not in r.stdout, "remap clears stale")
-    check(re.search(rf"^\s+{new_four[:7]}/1\s+OPEN\s+On four", r.stdout, re.M),
+    check(re.search(rf"^\s+{new_four[:7]}:1\s+OPEN\s+On four", r.stdout, re.M),
           "status lists a moved comment under the new commit")
-    check(re.search(rf"^\s+{c4[:7]}/1\s+REJECTED\s+Not four$", r.stdout, re.M)
-          and re.search(rf"^\s+{c2[:7]}/1\s+OPEN\s+On two$", r.stdout, re.M),
+    check(re.search(rf"^\s+{c4[:7]}:1\s+REJECTED\s+Not four$", r.stdout, re.M)
+          and re.search(rf"^\s+{c2[:7]}:1\s+OPEN\s+On two$", r.stdout, re.M),
           "status lists archived comments under their old addresses")
     check("comments: 5 (4 OPEN, 1 REJECTED)" in r.stdout,
           "status counts archived comments")
@@ -627,17 +628,17 @@ def test_remap(e):
 
     text = re.sub(r"^\* TODO ", "* REVIEWED ", new, flags=re.M)
     emacs_save(form, text)
-    e.run("git", "review-form", "reply", f"{new_three[:7]}/1", "--author",
+    e.run("git", "review-form", "reply", f"{new_three[:7]}:1", "--author",
           "tv", "--state", "REJECTED", "--as-reviewer", "-m", "x")
-    r = e.run("git", "review-form", "reply", f"{new_four[:7]}/1", "--author",
+    r = e.run("git", "review-form", "reply", f"{new_four[:7]}:1", "--author",
               "claude", "--state", "IMPLEMENTED", "-m", "Done.")
     check("On four" in r.stdout, "reply resolves a moved comment's new address")
     live_ = form.read_text().split("\n** Archive\n")[0]
     check("**** Response claude" in live_,
           "a reply lands under the moved comment, outside the Archive")
-    e.run("git", "review-form", "reply", f"{new_one[:7]}/1", "--author",
+    e.run("git", "review-form", "reply", f"{new_one[:7]}:1", "--author",
           "claude", "--state", "IMPLEMENTED", "-m", "Done.")
-    r = e.run("git", "review-form", "reply", f"{c2[:7]}/1", "--author", "tv",
+    r = e.run("git", "review-form", "reply", f"{c2[:7]}:1", "--author", "tv",
               "--state", "OPEN", "--as-reviewer", "-m", "Still.")
     check("On two" in r.stdout, "reply resolves an archived address")
     check("***** Response tv" in form.read_text().split("\n* Archive\n")[1],
@@ -662,7 +663,7 @@ def test_remap(e):
           and "** TODO Two\n" in new,
           "a later remap appends to the existing Archive")
     r = e.run("git", "review-form", "status")
-    check(re.search(rf"^\s+{new_one[:7]}/1\s+IMPLEMENTED\s+On one",
+    check(re.search(rf"^\s+{new_one[:7]}:1\s+IMPLEMENTED\s+On one",
                     r.stdout, re.M),
           "a comment on a commit with no successor stays archived")
 
@@ -674,7 +675,7 @@ def test_remap(e):
                         subtree_start(text, c4))
     emacs_save(form, text)
     r = e.run("git", "review-form", "remap", "-n")
-    check(f"moved    {c4[:7]}/1 -> {four[:7]}/2  Late" in r.stdout
+    check(f"moved    {c4[:7]}:1 -> {four[:7]}:2  Late" in r.stdout
           and form.read_text() == text,
           "remap -n plans a repair and writes nothing")
     e.run("git", "review-form", "remap")
